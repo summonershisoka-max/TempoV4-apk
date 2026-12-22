@@ -83,10 +83,29 @@ function getArtistArtworkCacheKey(artist: string) {
   return normalizedArtist ? `artist:${normalizedArtist}` : null;
 }
 
+function getAlbumArtworkCacheKey(album: string, artist: string) {
+  const normalizedAlbum = normalizeFolderName(album).replace(/[^a-z0-9]+/g, '');
+  const normalizedArtist = normalizeFolderName(artist).replace(/[^a-z0-9]+/g, '');
+  return normalizedAlbum ? `album:${normalizedArtist}|${normalizedAlbum}` : null;
+}
+
+function getArtworkArtist(item: MediaFile) {
+  return item.artist || getFilenameSearchTerms(item.name).artist;
+}
+
+function getArtworkSearchGroupKey(item: MediaFile) {
+  const artist = getArtworkArtist(item);
+  const albumKey = item.album ? getAlbumArtworkCacheKey(item.album, artist) : null;
+  if (albumKey) return albumKey;
+  return (artist && getArtistArtworkCacheKey(artist)) || `track:${item.uri}`;
+}
+
 function hasSameArtist(first: MediaFile, second: MediaFile) {
-  const firstArtist = first.artist ? getArtistArtworkCacheKey(first.artist) : null;
-  const secondArtist = second.artist ? getArtistArtworkCacheKey(second.artist) : null;
-  return firstArtist !== null && firstArtist === secondArtist;
+  const firstArtist = getArtworkArtist(first);
+  const secondArtist = getArtworkArtist(second);
+  const firstArtistKey = firstArtist ? getArtistArtworkCacheKey(firstArtist) : null;
+  const secondArtistKey = secondArtist ? getArtistArtworkCacheKey(secondArtist) : null;
+  return firstArtistKey !== null && firstArtistKey === secondArtistKey;
 }
 
 function isPlaylist(value: unknown): value is Playlist {
@@ -343,8 +362,9 @@ async function findOnlineArtwork(item: MediaFile) {
     .map((part) => part.trim().toLocaleLowerCase())
     .join('|');
   await loadOnlineArtworkCache();
+  const albumCacheKey = item.album ? getAlbumArtworkCacheKey(item.album, artist) : null;
   const artistCacheKey = artist ? getArtistArtworkCacheKey(artist) : null;
-  for (const key of [cacheKey, artistCacheKey]) {
+  for (const key of [cacheKey, albumCacheKey, artistCacheKey]) {
     if (!key) continue;
     const cachedUri = onlineArtworkCache.get(key);
     if (!cachedUri) continue;
@@ -438,6 +458,7 @@ async function findOnlineArtwork(item: MediaFile) {
         }
         if (!localCover.exists) throw new Error('La pochette n’a pas pu être enregistrée localement.');
         onlineArtworkCache.set(cacheKey, localCover.uri);
+        if (albumCacheKey) onlineArtworkCache.set(albumCacheKey, localCover.uri);
         if (artistCacheKey) onlineArtworkCache.set(artistCacheKey, localCover.uri);
         await saveOnlineArtworkCache();
         return localCover.uri;
@@ -617,8 +638,19 @@ export default function App() {
   }, []);
 
   const applyArtworkToRelatedTracks = useCallback(async (item: MediaFile, artworkUri: string) => {
-    const matches = (track: MediaFile) =>
-      track.uri === item.uri || hasSameArtist(item, track);
+    const artist = getArtworkArtist(item);
+    const albumCacheKey = item.album
+      ? getAlbumArtworkCacheKey(item.album, artist)
+      : null;
+    const matches = (track: MediaFile) => {
+      if (track.uri === item.uri) return true;
+      if (albumCacheKey) {
+        return track.album
+          ? getAlbumArtworkCacheKey(track.album, getArtworkArtist(track)) === albumCacheKey
+          : false;
+      }
+      return hasSameArtist(item, track);
+    };
     setMediaFiles((current) =>
       current.map((track) =>
         matches(track) && !track.artworkUri ? { ...track, artworkUri } : track,
@@ -642,16 +674,26 @@ export default function App() {
 
   const lookupMissingArtwork = useCallback(async (items: MediaFile[]) => {
     const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
+    const groups = new Map<string, MediaFile[]>();
+    for (const item of missingArtwork) {
+      const key = getArtworkSearchGroupKey(item);
+      const group = groups.get(key);
+      if (group) group.push(item);
+      else groups.set(key, [item]);
+    }
+
     let found = 0;
+    let completed = 0;
     setArtworkSearchProgress(0);
 
-    for (const [index, item] of missingArtwork.entries()) {
-      const artworkUri = await findOnlineArtwork(item);
+    for (const group of groups.values()) {
+      const artworkUri = await findOnlineArtwork(group[0]);
       if (artworkUri) {
-        found += 1;
-        await applyArtworkToRelatedTracks(item, artworkUri);
+        found += group.length;
+        await applyArtworkToRelatedTracks(group[0], artworkUri);
       }
-      setArtworkSearchProgress(index + 1);
+      completed += group.length;
+      setArtworkSearchProgress(completed);
     }
 
     return { found, total: missingArtwork.length };

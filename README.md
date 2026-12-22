@@ -16,6 +16,7 @@ Lecteur mobile de fichiers audio MP3 et de vidéos MP4, construit avec Expo et R
 - Boucle du morceau en cours ou boucle complète de la playlist
 - Visualiseur audio en temps réel à partir du signal du morceau
 - Recherche facultative de pochettes sur MusicBrainz et Cover Art Archive si le MP3 n’en contient pas
+- Recherche regroupée par album pour éviter les requêtes répétées pour chaque titre
 - Pochettes trouvées téléchargées dans le stockage privé pour rester visibles hors ligne
 - Lecture audio en arrière-plan et commandes précédent/suivant sur l’écran de verrouillage Android
 - Lecture vidéo avec commandes natives
