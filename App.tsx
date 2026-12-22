@@ -10,7 +10,6 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, Paths } from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as MediaLibrary from 'expo-media-library';
 import { VideoView, useVideoPlayer } from 'expo-video';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -48,7 +47,7 @@ type Playlist = {
 };
 
 const PLAYLISTS_STORAGE_KEY = 'tempv2.playlists.v1';
-const ONLINE_ARTWORK_CACHE_KEY = 'tempv2.online-artwork.v1';
+const ONLINE_ARTWORK_CACHE_KEY = 'tempv2.online-artwork.v3';
 const VISUALIZER_BAR_COUNT = 32;
 const ARTWORK_PALETTES = [
   { background: '#24344A', accent: '#7AB8C8', shade: '#5762A5' },
@@ -78,34 +77,13 @@ function getDisplayTitle(item: MediaFile) {
   return item.title || item.name.replace(/\.[^.]+$/, '');
 }
 
-function getArtistArtworkCacheKey(artist: string) {
-  const normalizedArtist = normalizeFolderName(artist).replace(/[^a-z0-9]+/g, '');
-  return normalizedArtist ? `artist:${normalizedArtist}` : null;
-}
-
-function getAlbumArtworkCacheKey(album: string, artist: string) {
-  const normalizedAlbum = normalizeFolderName(album).replace(/[^a-z0-9]+/g, '');
-  const normalizedArtist = normalizeFolderName(artist).replace(/[^a-z0-9]+/g, '');
-  return normalizedAlbum ? `album:${normalizedArtist}|${normalizedAlbum}` : null;
-}
-
-function getArtworkArtist(item: MediaFile) {
-  return item.artist || getFilenameSearchTerms(item.name).artist;
-}
-
-function getArtworkSearchGroupKey(item: MediaFile) {
-  const artist = getArtworkArtist(item);
-  const albumKey = item.album ? getAlbumArtworkCacheKey(item.album, artist) : null;
-  if (albumKey) return albumKey;
-  return (artist && getArtistArtworkCacheKey(artist)) || `track:${item.uri}`;
-}
-
-function hasSameArtist(first: MediaFile, second: MediaFile) {
-  const firstArtist = getArtworkArtist(first);
-  const secondArtist = getArtworkArtist(second);
-  const firstArtistKey = firstArtist ? getArtistArtworkCacheKey(firstArtist) : null;
-  const secondArtistKey = secondArtist ? getArtistArtworkCacheKey(secondArtist) : null;
-  return firstArtistKey !== null && firstArtistKey === secondArtistKey;
+function getRecordingKey(item: MediaFile) {
+  const { title, artist } = getArtworkSearchTerms(item);
+  const normalizedTitle = normalizeArtworkSearchText(title);
+  const normalizedArtist = normalizeArtworkSearchText(artist);
+  return normalizedTitle && normalizedArtist
+    ? `recording:${normalizedArtist}:${normalizedTitle}`
+    : null;
 }
 
 function isPlaylist(value: unknown): value is Playlist {
@@ -332,6 +310,372 @@ function getFilenameSearchTerms(name: string) {
   };
 }
 
+function getArtworkSearchTerms(item: MediaFile) {
+  const filenameTerms = getFilenameSearchTerms(item.name);
+  const titleTerms = item.title ? getFilenameSearchTerms(item.title) : { title: '', artist: '' };
+  const rawTitle = titleTerms.title || item.title || filenameTerms.title;
+  const bracketedArtist =
+    rawTitle.match(/^\s*[【[]([^】\]]+)[】\]]/)?.[1] ??
+    filenameTerms.title.match(/^\s*[【[]([^】\]]+)[】\]]/)?.[1] ??
+    '';
+  const filenameArtist = /^\d+$/.test(filenameTerms.artist) ? '' : filenameTerms.artist;
+  const cleanTitle = (value: string) =>
+    value
+      .replace(/^\s*[【[][^】\]]+[】\]]\s*/, '')
+      .replace(/\[[^\]]*\]|\([^)]*\)|（[^）]*）|［[^］]*］/g, ' ')
+      .replace(/\b(?:official|audio|video|lyrics?|clip|visualizer|hd|4k)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  return {
+    title: cleanTitle(rawTitle),
+    artist: item.artist || titleTerms.artist || bracketedArtist || filenameArtist,
+  };
+}
+
+function normalizeArtworkSearchText(value: string) {
+  return normalizeFolderName(value)
+    .replace(/\[[^\]]*\]|\([^)]*\)|（[^）]*）|［[^］]*］/g, ' ')
+    .replace(/\b(?:official|audio|video|lyrics?|clip|visualizer|hd|4k)\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function getTextSimilarity(first: string, second: string) {
+  const normalizedFirst = normalizeArtworkSearchText(first);
+  const normalizedSecond = normalizeArtworkSearchText(second);
+  if (!normalizedFirst || !normalizedSecond) return 0;
+  if (normalizedFirst === normalizedSecond) return 1;
+  if (
+    normalizedFirst.startsWith(`${normalizedSecond} `) ||
+    normalizedSecond.startsWith(`${normalizedFirst} `)
+  ) {
+    return Math.min(normalizedFirst.length, normalizedSecond.length) /
+      Math.max(normalizedFirst.length, normalizedSecond.length);
+  }
+  const firstWords = new Set(normalizedFirst.split(' '));
+  const secondWords = new Set(normalizedSecond.split(' '));
+  const sharedWords = [...firstWords].filter((word) => secondWords.has(word)).length;
+  return sharedWords / new Set([...firstWords, ...secondWords]).size;
+}
+
+function isConfidentArtworkMatch(
+  expectedTitle: string,
+  expectedArtist: string,
+  actualTitle: string,
+  actualArtist: string,
+) {
+  const titleMatches = getTextSimilarity(expectedTitle, actualTitle) >= 0.9;
+  const artistMatches =
+    !expectedArtist ||
+    normalizeArtworkSearchText(expectedArtist) === normalizeArtworkSearchText(actualArtist);
+  return titleMatches && artistMatches;
+}
+
+function findArtworkMatch<T>(
+  candidates: T[],
+  title: string,
+  artist: string,
+  getTitle: (candidate: T) => string,
+  getArtist: (candidate: T) => string,
+) {
+  const exactArtistMatch = candidates.find((candidate) =>
+    isConfidentArtworkMatch(title, artist, getTitle(candidate), getArtist(candidate)),
+  );
+  if (exactArtistMatch) return exactArtistMatch;
+
+  const normalizedTitle = normalizeArtworkSearchText(title);
+  const exactTitleMatches = candidates.filter(
+    (candidate) => normalizeArtworkSearchText(getTitle(candidate)) === normalizedTitle,
+  );
+  if (artist) return undefined;
+
+  const matchingArtists = new Set(
+    exactTitleMatches.map((candidate) => normalizeArtworkSearchText(getArtist(candidate))),
+  );
+  return exactTitleMatches.length > 0 && matchingArtists.size === 1 && !matchingArtists.has('')
+    ? exactTitleMatches[0]
+    : undefined;
+}
+
+function getYoutubeText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object') return '';
+  const record = value as Record<string, unknown>;
+  if (typeof record.simpleText === 'string') return record.simpleText;
+  if (Array.isArray(record.runs)) {
+    return record.runs
+      .map((run) =>
+        run && typeof run === 'object' && typeof (run as Record<string, unknown>).text === 'string'
+          ? (run as Record<string, string>).text
+          : '',
+      )
+      .join('');
+  }
+  return '';
+}
+
+function getYoutubeThumbnail(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  if (Array.isArray(record.thumbnails)) {
+    const thumbnails = record.thumbnails
+      .filter(
+        (thumbnail): thumbnail is Record<string, unknown> =>
+          Boolean(thumbnail) &&
+          typeof thumbnail === 'object' &&
+          typeof (thumbnail as Record<string, unknown>).url === 'string',
+      )
+      .sort(
+        (first, second) =>
+          Number(second.width ?? 0) * Number(second.height ?? 0) -
+          Number(first.width ?? 0) * Number(first.height ?? 0),
+      );
+    if (typeof thumbnails[0]?.url === 'string') return thumbnails[0].url;
+  }
+  for (const child of Object.values(record)) {
+    const thumbnail = getYoutubeThumbnail(child);
+    if (thumbnail) return thumbnail;
+  }
+  return undefined;
+}
+
+function extractYoutubeInitialData(html: string): unknown {
+  const markers = ['var ytInitialData =', 'ytInitialData =', '"ytInitialData":'];
+  let markerIndex = -1;
+  for (const marker of markers) {
+    markerIndex = html.indexOf(marker);
+    if (markerIndex >= 0) {
+      markerIndex += marker.length;
+      break;
+    }
+  }
+  if (markerIndex < 0) throw new Error('Résultats YouTube introuvables.');
+
+  const start = html.indexOf('{', markerIndex);
+  if (start < 0) throw new Error('Réponse YouTube invalide.');
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < html.length; index += 1) {
+    const character = html[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') inString = true;
+    else if (character === '{') depth += 1;
+    else if (character === '}') {
+      depth -= 1;
+      if (depth === 0) return JSON.parse(html.slice(start, index + 1)) as unknown;
+    }
+  }
+  throw new Error('Réponse YouTube incomplète.');
+}
+
+type YoutubeArtworkResult = {
+  title: string;
+  artist: string;
+  artworkUri?: string;
+};
+
+function findYoutubeArtworkResults(value: unknown, results: YoutubeArtworkResult[] = []) {
+  if (!value || typeof value !== 'object') return results;
+  if (Array.isArray(value)) {
+    for (const item of value) findYoutubeArtworkResults(item, results);
+    return results;
+  }
+
+  const record = value as Record<string, unknown>;
+  const video = record.videoRenderer;
+  const musicTrack = record.musicResponsiveListItemRenderer;
+  const renderer =
+    (video && typeof video === 'object' ? video : undefined) ??
+    (musicTrack && typeof musicTrack === 'object' ? musicTrack : undefined);
+
+  if (renderer && typeof renderer === 'object') {
+    const item = renderer as Record<string, unknown>;
+    const columns = Array.isArray(item.flexColumns) ? item.flexColumns : [];
+    const getColumnText = (index: number) => {
+      const column = columns[index];
+      if (!column || typeof column !== 'object') return '';
+      const columnRecord = column as Record<string, unknown>;
+      const flexColumn = columnRecord.musicResponsiveListItemFlexColumnRenderer;
+      return flexColumn && typeof flexColumn === 'object'
+        ? getYoutubeText((flexColumn as Record<string, unknown>).text)
+        : '';
+    };
+    const title = getYoutubeText(item.title) || getColumnText(0);
+    const artist =
+      getYoutubeText(item.ownerText) ||
+      getYoutubeText(item.shortBylineText) ||
+      getYoutubeText(item.longBylineText) ||
+      getColumnText(1).split(/\s[•·]\s/)[0].trim();
+    const artworkUri = getYoutubeThumbnail(item.thumbnail);
+    if (title && artworkUri) results.push({ title, artist, artworkUri });
+  }
+
+  for (const child of Object.values(record)) findYoutubeArtworkResults(child, results);
+  return results;
+}
+
+function findYoutubeArtworkMatch(
+  results: YoutubeArtworkResult[],
+  title: string,
+  artist: string,
+) {
+  const expectedTitle = normalizeArtworkSearchText(title);
+  const titleMatches = (candidateTitle: string) => {
+    const normalizedTitle = normalizeArtworkSearchText(candidateTitle);
+    return (
+      getTextSimilarity(title, candidateTitle) >= 0.9 ||
+      (Array.from(expectedTitle).filter((character) => /[\p{L}\p{N}]/u.test(character)).length >= 2 &&
+        ` ${normalizedTitle} `.includes(` ${expectedTitle} `))
+    );
+  };
+
+  if (!artist) {
+    const matchingTitles = results.filter((result) => titleMatches(result.title));
+    const matchingArtists = new Set(
+      matchingTitles.map((result) => normalizeArtworkSearchText(result.artist)),
+    );
+    return matchingTitles.length > 0 &&
+      matchingArtists.size === 1 &&
+      !matchingArtists.has('')
+      ? matchingTitles[0]
+      : undefined;
+  }
+
+  const expectedArtist = normalizeArtworkSearchText(artist);
+  return results.find((result) => {
+    const candidateTitle = normalizeArtworkSearchText(result.title);
+    const candidateArtist = normalizeArtworkSearchText(
+      result.artist.replace(/\s*-\s*(?:topic|vevo)\s*$/i, ''),
+    );
+    const hasExpectedArtistInTitle =
+      ` ${candidateTitle} `.includes(` ${expectedArtist} `);
+    const artistMatches =
+      candidateArtist === expectedArtist ||
+      ` ${candidateArtist} `.includes(` ${expectedArtist} `) ||
+      hasExpectedArtistInTitle;
+    return titleMatches(result.title) && artistMatches;
+  });
+}
+
+function findYoutubeHtmlArtwork(
+  html: string,
+  title: string,
+  artist: string,
+): string | undefined {
+  const expectedTitle = normalizeArtworkSearchText(title);
+  const expectedArtist = normalizeArtworkSearchText(artist);
+  const ids = [...new Set([
+    ...[...html.matchAll(/["']\/watch\?v=([a-zA-Z0-9_-]{11})["']/g)].map((match) => match[1]),
+    ...[...html.matchAll(/["']videoId["']\s*:\s*["']([a-zA-Z0-9_-]{11})["']/g)].map((match) => match[1]),
+  ])];
+
+  for (const id of ids) {
+    const idIndex = html.indexOf(id);
+    if (idIndex < 0) continue;
+    const surrounding = html.slice(
+      Math.max(0, idIndex - 6000),
+      Math.min(html.length, idIndex + 6000),
+    );
+    const normalizedSurrounding = normalizeArtworkSearchText(
+      surrounding
+        .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
+          String.fromCharCode(Number.parseInt(hex, 16)),
+        )
+        .replace(/\\[nrt]/g, ' ')
+        .replace(/\\(["'\\/])/g, '$1'),
+    );
+    if (!normalizedSurrounding.includes(expectedTitle)) continue;
+    if (expectedArtist &&
+      !normalizedSurrounding.includes(expectedArtist)) continue;
+    return `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  }
+  return undefined;
+}
+
+async function findYoutubeArtwork(
+  title: string,
+  artist: string,
+  cacheKey: string,
+) {
+  try {
+    const queries = [...new Set([
+      [artist, `"${title}"`].filter(Boolean).join(' '),
+      [artist, title].filter(Boolean).join(' '),
+      `"${title}"`,
+    ])];
+    const endpoints = [
+      (query: string) => `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+      (query: string) => `https://music.youtube.com/search?q=${encodeURIComponent(query)}`,
+    ];
+
+    for (const endpoint of endpoints) {
+      for (const query of queries) {
+        try {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 8000);
+          let html: string;
+          try {
+            const response = await fetch(endpoint(query), {
+              headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0 (Linux; Android 10)' },
+              signal: controller.signal,
+            });
+            if (!response.ok) throw new Error(`YouTube a répondu ${response.status}.`);
+            html = await response.text();
+          } finally {
+            clearTimeout(timeout);
+          }
+
+          const htmlMatch = findYoutubeHtmlArtwork(html, title, artist);
+          if (htmlMatch) return await saveDownloadedArtwork(htmlMatch, cacheKey);
+          const results = findYoutubeArtworkResults(extractYoutubeInitialData(html));
+          const match = findYoutubeArtworkMatch(results, title, artist);
+          if (match?.artworkUri) return await saveDownloadedArtwork(match.artworkUri, cacheKey);
+        } catch (error) {
+          console.warn('Une recherche YouTube n’a pas abouti.', error);
+        }
+      }
+    }
+  } catch (error) {
+    console.warn('Recherche YouTube impossible.', error);
+  }
+  return undefined;
+}
+
+async function fetchArtworkJson(url: string) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`Le service de pochettes a répondu ${response.status}.`);
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function saveDownloadedArtwork(uri: string, cacheKey: string) {
+  if (!uri.startsWith('https://')) return undefined;
+  artworkDirectory.create({ intermediates: true, idempotent: true });
+  const extension = new URL(uri).pathname.match(/\.(png|webp|jpe?g)$/i)?.[1] ?? 'jpg';
+  const localCover = new File(artworkDirectory, getArtworkCacheFilename(cacheKey, extension));
+  if (!localCover.exists) {
+    await File.downloadFileAsync(uri, localCover, { idempotent: true });
+  }
+  if (!localCover.exists) throw new Error('La pochette n’a pas pu être enregistrée localement.');
+  onlineArtworkCache.set(cacheKey, localCover.uri);
+  await saveOnlineArtworkCache();
+  return localCover.uri;
+}
+
 function getArtworkCacheFilename(key: string, extension: string) {
   let hash = 2166136261;
   for (let index = 0; index < key.length; index += 1) {
@@ -352,124 +696,182 @@ async function storeArtworkBytes(bytes: Uint8Array, mime: string, key: string) {
   return file.uri;
 }
 
-async function findOnlineArtwork(item: MediaFile) {
-  const filenameTerms = getFilenameSearchTerms(item.name);
-  const title = item.title || filenameTerms.title;
-  const artist = item.artist || filenameTerms.artist;
+async function findOnlineArtwork(item: MediaFile, refresh = false) {
+  const { title, artist } = getArtworkSearchTerms(item);
   if (!title) return undefined;
 
-  const cacheKey = [artist, title, item.album ?? '']
+  const cacheKey = [artist, title]
     .map((part) => part.trim().toLocaleLowerCase())
     .join('|');
   await loadOnlineArtworkCache();
-  const albumCacheKey = item.album ? getAlbumArtworkCacheKey(item.album, artist) : null;
-  const artistCacheKey = artist ? getArtistArtworkCacheKey(artist) : null;
-  for (const key of [cacheKey, albumCacheKey, artistCacheKey]) {
-    if (!key) continue;
-    const cachedUri = onlineArtworkCache.get(key);
-    if (!cachedUri) continue;
-    try {
-      if (new File(cachedUri).exists) return cachedUri;
-    } catch (error) {
-      console.warn('Pochette locale illisible.', error);
+  if (!refresh) {
+    const cachedUri = onlineArtworkCache.get(cacheKey);
+    if (cachedUri) {
+      try {
+        if (new File(cachedUri).exists) return cachedUri;
+      } catch (error) {
+        console.warn('Pochette locale illisible.', error);
+      }
+      onlineArtworkCache.delete(cacheKey);
     }
-    onlineArtworkCache.delete(key);
   }
 
   const escapeQuery = (value: string) => value.replace(/["\\]/g, '\\$&');
   const releaseIds: string[] = [];
 
   try {
-    if (item.album) {
-      const releaseQuery = [
-        `release:"${escapeQuery(item.album)}"`,
-        artist ? `artist:"${escapeQuery(artist)}"` : '',
-      ].filter(Boolean).join(' AND ');
-      const releaseResponse = await requestMusicBrainz(
-        `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(releaseQuery)}&fmt=json&limit=3`,
+    const recordingQuery = [
+      `recording:"${escapeQuery(title)}"`,
+      artist ? `artist:"${escapeQuery(artist)}"` : '',
+    ].filter(Boolean).join(' AND ');
+    const recordingResponse = await requestMusicBrainz(
+      `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(recordingQuery)}&fmt=json&limit=8`,
+    );
+    const recordingData = (await recordingResponse.json()) as {
+      recordings?: {
+        id: string;
+        title?: string;
+        score?: number;
+        'artist-credit'?: { name?: string; artist?: { name?: string } }[];
+        releases?: { id: string }[];
+      }[];
+    };
+    const matchingRecordings = (recordingData.recordings ?? [])
+      .filter((recording) => (recording.score ?? 0) >= 70)
+      .filter((recording) =>
+        isConfidentArtworkMatch(
+          title,
+          artist,
+          recording.title ?? '',
+          (recording['artist-credit'] ?? [])
+            .map((credit) => credit.artist?.name ?? credit.name ?? '')
+            .join(' '),
+        ),
       );
-      const releaseData = (await releaseResponse.json()) as {
-        releases?: { id: string; score?: number }[];
-      };
-      releaseIds.push(
-        ...(releaseData.releases ?? [])
-          .filter((release) => (release.score ?? 0) >= (artist ? 70 : 90))
-          .map((release) => release.id),
-      );
-    }
+    releaseIds.push(
+      ...matchingRecordings.flatMap((recording) =>
+        (recording.releases ?? []).map((release) => release.id),
+      ),
+    );
 
-    if (releaseIds.length === 0) {
-      const recordingQuery = [
-        `recording:"${escapeQuery(title)}"`,
-        artist ? `artist:"${escapeQuery(artist)}"` : '',
-      ].filter(Boolean).join(' AND ');
-      const recordingResponse = await requestMusicBrainz(
-        `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(recordingQuery)}&fmt=json&limit=3`,
+    if (matchingRecordings.length > 0 && releaseIds.length === 0) {
+      const detailResponse = await requestMusicBrainz(
+        `https://musicbrainz.org/ws/2/recording/${matchingRecordings[0].id}?inc=releases&fmt=json`,
       );
-      const recordingData = (await recordingResponse.json()) as {
-        recordings?: { id: string; score?: number; releases?: { id: string }[] }[];
+      const detailData = (await detailResponse.json()) as {
+        releases?: { id: string }[];
       };
-      const minimumScore = artist ? 70 : 90;
-      const recording = (recordingData.recordings ?? []).find(
-        (result) => (result.score ?? 0) >= minimumScore,
-      );
-      releaseIds.push(...(recording?.releases ?? []).map((release) => release.id));
-
-      if (recording && releaseIds.length === 0) {
-        const detailResponse = await requestMusicBrainz(
-          `https://musicbrainz.org/ws/2/recording/${recording.id}?inc=releases&fmt=json`,
-        );
-        const detailData = (await detailResponse.json()) as {
-          releases?: { id: string }[];
-        };
-        releaseIds.push(...(detailData.releases ?? []).map((release) => release.id));
-      }
+      releaseIds.push(...(detailData.releases ?? []).map((release) => release.id));
     }
 
     for (const releaseId of [...new Set(releaseIds)].slice(0, 3)) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 10000);
-      let response: Response;
       try {
-        response = await fetch(`https://coverartarchive.org/release/${releaseId}`, {
-          headers: { Accept: 'application/json' },
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timeout);
-      }
-      if (response.status === 404) continue;
-      if (!response.ok) throw new Error(`Cover Art Archive a répondu ${response.status}.`);
-      const coverData = (await response.json()) as {
+        const coverData = (await fetchArtworkJson(
+          `https://coverartarchive.org/release/${releaseId}`,
+        )) as {
           images?: {
             front?: boolean;
             image?: string;
             thumbnails?: Record<string, string>;
           }[];
         };
-      const cover = coverData.images?.find((image) => image.front) ?? coverData.images?.[0];
-      const coverUri = cover?.thumbnails?.['500'] ?? cover?.thumbnails?.large ?? cover?.image;
-      if (coverUri?.startsWith('https://')) {
-        artworkDirectory.create({ intermediates: true, idempotent: true });
-        const extension = new URL(coverUri).pathname.match(/\.(png|webp|jpe?g)$/i)?.[1] ?? 'jpg';
-        const localCover = new File(artworkDirectory, getArtworkCacheFilename(cacheKey, extension));
-        if (!localCover.exists) {
-          await File.downloadFileAsync(coverUri, localCover, { idempotent: true });
+        const cover = coverData.images?.find((image) => image.front) ?? coverData.images?.[0];
+        const coverUri = cover?.thumbnails?.['500'] ?? cover?.thumbnails?.large ?? cover?.image;
+        if (coverUri) {
+          const savedUri = await saveDownloadedArtwork(coverUri, cacheKey);
+          if (savedUri) return savedUri;
         }
-        if (!localCover.exists) throw new Error('La pochette n’a pas pu être enregistrée localement.');
-        onlineArtworkCache.set(cacheKey, localCover.uri);
-        if (albumCacheKey) onlineArtworkCache.set(albumCacheKey, localCover.uri);
-        if (artistCacheKey) onlineArtworkCache.set(artistCacheKey, localCover.uri);
-        await saveOnlineArtworkCache();
-        return localCover.uri;
+      } catch (error) {
+        console.warn('Pochette MusicBrainz indisponible.', error);
       }
     }
-
-    return undefined;
   } catch (error) {
-    console.warn('Recherche de pochette en ligne impossible.', error);
-    return undefined;
+    console.warn('Recherche MusicBrainz impossible; essai des catalogues musicaux.', error);
   }
+
+  const searchTerm = [artist, title].filter(Boolean).join(' ');
+  try {
+    const deezerData = (await fetchArtworkJson(
+      `https://api.deezer.com/search?q=${encodeURIComponent(searchTerm)}&limit=8`,
+    )) as {
+      data?: {
+        title?: string;
+        artist?: { name?: string };
+        album?: { cover_big?: string; cover_medium?: string; cover?: string };
+      }[];
+    };
+    let deezerMatch = findArtworkMatch(
+      deezerData.data ?? [],
+      title,
+      artist,
+      (result) => result.title ?? '',
+      (result) => result.artist?.name ?? '',
+    );
+    if (!deezerMatch && artist) {
+      const titleOnlyData = (await fetchArtworkJson(
+        `https://api.deezer.com/search?q=${encodeURIComponent(title)}&limit=8`,
+      )) as typeof deezerData;
+      deezerMatch = findArtworkMatch(
+        titleOnlyData.data ?? [],
+        title,
+        artist,
+        (result) => result.title ?? '',
+        (result) => result.artist?.name ?? '',
+      );
+    }
+    const deezerCover =
+      deezerMatch?.album?.cover_big ??
+      deezerMatch?.album?.cover_medium ??
+      deezerMatch?.album?.cover;
+    if (deezerCover) {
+      const savedUri = await saveDownloadedArtwork(deezerCover, cacheKey);
+      if (savedUri) return savedUri;
+    }
+  } catch (error) {
+    console.warn('Recherche Deezer impossible; essai Apple Music.', error);
+  }
+
+  try {
+    const appleData = (await fetchArtworkJson(
+      `https://itunes.apple.com/search?entity=song&limit=10&term=${encodeURIComponent(searchTerm)}`,
+    )) as {
+      results?: {
+        trackName?: string;
+        artistName?: string;
+        artworkUrl100?: string;
+        artworkUrl60?: string;
+      }[];
+    };
+    let appleMatch = findArtworkMatch(
+      appleData.results ?? [],
+      title,
+      artist,
+      (result) => result.trackName ?? '',
+      (result) => result.artistName ?? '',
+    );
+    if (!appleMatch && artist) {
+      const titleOnlyData = (await fetchArtworkJson(
+        `https://itunes.apple.com/search?entity=song&limit=10&term=${encodeURIComponent(title)}`,
+      )) as typeof appleData;
+      appleMatch = findArtworkMatch(
+        titleOnlyData.results ?? [],
+        title,
+        artist,
+        (result) => result.trackName ?? '',
+        (result) => result.artistName ?? '',
+      );
+    }
+    if (appleMatch?.artworkUrl100 || appleMatch?.artworkUrl60) {
+      const artworkUri = appleMatch.artworkUrl100 ?? appleMatch.artworkUrl60 ?? '';
+      const highResolutionUri = artworkUri.replace(/\/\d+x\d+bb(?=\.)/, '/600x600bb');
+      const savedUri = await saveDownloadedArtwork(highResolutionUri, cacheKey);
+      if (savedUri) return savedUri;
+    }
+  } catch (error) {
+    console.warn('Recherche Apple Music impossible.', error);
+  }
+
+  return await findYoutubeArtwork(title, artist, cacheKey);
 }
 
 function getArtworkPalette(name: string) {
@@ -566,18 +968,23 @@ export default function App() {
   const [draftPlaylistId, setDraftPlaylistId] = useState<string | null>(null);
   const [playlistName, setPlaylistName] = useState('');
   const [draftTrackUris, setDraftTrackUris] = useState<string[]>([]);
-  const [isScanning, setIsScanning] = useState(false);
   const [isSearchingArtwork, setIsSearchingArtwork] = useState(false);
   const [artworkSearchProgress, setArtworkSearchProgress] = useState(0);
+  const [artworkSearchTotal, setArtworkSearchTotal] = useState(0);
   const [loopMode, setLoopMode] = useState<LoopMode>('off');
   const [visualizerEnabled, setVisualizerEnabled] = useState(false);
   const [visualizerLevels, setVisualizerLevels] = useState<number[]>(
     () => Array(VISUALIZER_BAR_COUNT).fill(0.06),
   );
-  const audioPlaylist = useAudioPlaylist({ sources: [] });
+  const [audioQueue, setAudioQueue] = useState<{
+    tracks: MediaFile[];
+    selectedUri: string | null;
+  }>({ tracks: [], selectedUri: null });
+  const audioPlaylist = useAudioPlaylist({
+    sources: audioQueue.tracks.map((track) => track.uri),
+  });
   const audioPlaylistRef = useRef(audioPlaylist);
   const audioStatus = useAudioPlaylistStatus(audioPlaylist);
-  // The playlist owns lock-screen track actions; the player provides audible output and samples.
   const player = useAudioPlayer(null);
   const playerRef = useRef(player);
   const playerStatus = useAudioPlayerStatus(player);
@@ -611,6 +1018,7 @@ export default function App() {
   const missingArtworkCount = mediaFiles.filter(
     (item) => item.kind === 'audio' && !item.artworkUri,
   ).length;
+  const audioFileCount = mediaFiles.filter((item) => item.kind === 'audio').length;
   const progress = audioStatus.duration
     ? Math.min(audioStatus.currentTime / audioStatus.duration, 1)
     : 0;
@@ -637,31 +1045,31 @@ export default function App() {
     }
   }, []);
 
-  const applyArtworkToRelatedTracks = useCallback(async (item: MediaFile, artworkUri: string) => {
-    const artist = getArtworkArtist(item);
-    const albumCacheKey = item.album
-      ? getAlbumArtworkCacheKey(item.album, artist)
-      : null;
-    const matches = (track: MediaFile) => {
-      if (track.uri === item.uri) return true;
-      if (albumCacheKey) {
-        return track.album
-          ? getAlbumArtworkCacheKey(track.album, getArtworkArtist(track)) === albumCacheKey
-          : false;
-      }
-      return hasSameArtist(item, track);
-    };
+  const applyArtworkToRelatedTracks = useCallback(async (
+    item: MediaFile,
+    artworkUri: string,
+    replaceExisting = false,
+  ) => {
+    const recordingKey = getRecordingKey(item);
+    const matches = (track: MediaFile) =>
+      track.uri === item.uri ||
+      (recordingKey !== null && getRecordingKey(track) === recordingKey);
+    const updateTrack = (track: MediaFile) =>
+      matches(track) && (replaceExisting || !track.artworkUri)
+        ? { ...track, artworkUri }
+        : track;
+
     setMediaFiles((current) =>
-      current.map((track) =>
-        matches(track) && !track.artworkUri ? { ...track, artworkUri } : track,
-      ),
+      current.map(updateTrack),
     );
+    playbackQueue.current = {
+      ...playbackQueue.current,
+      tracks: playbackQueue.current.tracks.map(updateTrack),
+    };
 
     const updatedPlaylists = playlistsRef.current.map((playlist) => ({
       ...playlist,
-      tracks: playlist.tracks.map((track) =>
-        matches(track) && !track.artworkUri ? { ...track, artworkUri } : track,
-      ),
+      tracks: playlist.tracks.map(updateTrack),
     }));
     if (updatedPlaylists.some((playlist, index) =>
       playlist.tracks.some((track, trackIndex) =>
@@ -670,30 +1078,40 @@ export default function App() {
     )) {
       await savePlaylists(updatedPlaylists);
     }
+
+    const selectedTrack = playbackQueue.current.tracks.find(
+      (track) => track.uri === playbackQueue.current.selectedUri,
+    );
+    if (selectedTrack?.artworkUri) {
+      audioPlaylistRef.current.updateLockScreenMetadata({
+        title: getDisplayTitle(selectedTrack),
+        artist:
+          selectedTrack.artist ||
+          getFilenameSearchTerms(selectedTrack.name).artist ||
+          'Fichier local',
+        artworkUrl: selectedTrack.artworkUri,
+      });
+    }
   }, [savePlaylists]);
 
-  const lookupMissingArtwork = useCallback(async (items: MediaFile[]) => {
-    const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
-    const groups = new Map<string, MediaFile[]>();
-    for (const item of missingArtwork) {
-      const key = getArtworkSearchGroupKey(item);
-      const group = groups.get(key);
-      if (group) group.push(item);
-      else groups.set(key, [item]);
-    }
-
+  const lookupMissingArtwork = useCallback(async (
+    items: MediaFile[],
+    replaceExisting = false,
+  ) => {
+    const missingArtwork = items.filter(
+      (item) => item.kind === 'audio' && (replaceExisting || !item.artworkUri),
+    );
     let found = 0;
-    let completed = 0;
     setArtworkSearchProgress(0);
+    setArtworkSearchTotal(missingArtwork.length);
 
-    for (const group of groups.values()) {
-      const artworkUri = await findOnlineArtwork(group[0]);
+    for (const [index, item] of missingArtwork.entries()) {
+      const artworkUri = await findOnlineArtwork(item, replaceExisting);
       if (artworkUri) {
-        found += group.length;
-        await applyArtworkToRelatedTracks(group[0], artworkUri);
+        found += 1;
+        await applyArtworkToRelatedTracks(item, artworkUri, replaceExisting);
       }
-      completed += group.length;
-      setArtworkSearchProgress(completed);
+      setArtworkSearchProgress(index + 1);
     }
 
     return { found, total: missingArtwork.length };
@@ -718,6 +1136,41 @@ export default function App() {
     } finally {
       setIsSearchingArtwork(false);
     }
+  };
+
+  const repairExistingArtwork = () => {
+    const audioFiles = mediaFiles.filter((item) => item.kind === 'audio');
+    if (audioFiles.length === 0) return;
+
+    Alert.alert(
+      'Vérifier les pochettes existantes ?',
+      `Tempo va rechercher chaque morceau dans les catalogues en ligne. Une pochette ne sera remplacée qu’avec un titre correspondant précisément${audioFiles.some((item) => getArtworkSearchTerms(item).artist) ? ' et le même artiste' : ''}. Si aucune correspondance fiable n’est trouvée, la pochette actuelle est conservée. Les noms et métadonnées des morceaux seront recherchés en ligne.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Vérifier',
+          onPress: async () => {
+            setIsSearchingArtwork(true);
+            try {
+              const result = await lookupMissingArtwork(audioFiles, true);
+              Alert.alert(
+                'Vérification terminée',
+                result.found > 0
+                  ? `${result.found} pochette${result.found === 1 ? '' : 's'} vérifiée${result.found === 1 ? '' : 's'} et mise à jour.`
+                  : 'Aucune correspondance assez fiable. Vos pochettes actuelles ont été conservées.',
+              );
+            } catch (error) {
+              Alert.alert(
+                'Recherche impossible',
+                error instanceof Error ? error.message : 'Une erreur inattendue est survenue.',
+              );
+            } finally {
+              setIsSearchingArtwork(false);
+            }
+          },
+        },
+      ],
+    );
   };
 
   const offerArtworkSearch = (items: MediaFile[]) => {
@@ -756,7 +1209,6 @@ export default function App() {
       if (item.kind === 'audio' && !queue.some((track) => track.uri === item.uri)) {
         queue.push(item);
       }
-      const trackIndex = queue.findIndex((track) => track.uri === item.uri);
       playbackQueue.current = {
         ...playbackQueue.current,
         playingPlaylistId: playlistId,
@@ -767,42 +1219,21 @@ export default function App() {
       setPlayingPlaylistId(playlistId);
       if (item.kind === 'audio') {
         videoPlayer.pause();
-        audioPlaylistRef.current.pause();
-        audioPlaylistRef.current.clear();
-        for (const track of queue) audioPlaylistRef.current.add(track.uri);
-        audioPlaylistRef.current.loop =
-          loopMode === 'track' ? 'single' : loopMode === 'playlist' ? 'all' : 'none';
-        audioPlaylistRef.current.skipTo(Math.max(trackIndex, 0));
-        audioPlaylistRef.current.setActiveForLockScreen(
-          true,
-          {
-            title: getDisplayTitle(item),
-            artist: item.artist || 'Fichier local',
-            artworkUrl: item.artworkUri,
-          },
-          {
-            showSeekBackward: true,
-            showSeekForward: true,
-            showNextTrack: true,
-            showPreviousTrack: true,
-            seekBackwardIntervalSeconds: 15,
-            seekForwardIntervalSeconds: 15,
-          },
-        );
-        audioPlaylistRef.current.play();
+        setAudioQueue({ tracks: queue, selectedUri: item.uri });
       } else {
         audioPlaylistRef.current.pause();
         audioPlaylistRef.current.clearLockScreenControls();
         player.pause();
+        videoPlayer.pause();
         videoPlayer.replace(item.uri);
         videoPlayer.play();
       }
     },
-    [loopMode, mediaFiles, player, playlists, sortMode, videoPlayer],
+    [mediaFiles, player, playlists, sortMode, videoPlayer],
   );
 
   const playAdjacentTrack = (direction: -1 | 1) => {
-    if (playbackQueue.current.tracks.length < 2) return;
+    if (audioPlaylistRef.current.trackCount < 2) return;
     if (direction < 0) audioPlaylistRef.current.previous();
     else audioPlaylistRef.current.next();
   };
@@ -829,17 +1260,76 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const subscription = audioPlaylist.addListener('playlistStatusUpdate', (status) => {
+      if ('error' in status && typeof status.error === 'string') {
+        Alert.alert('Lecture impossible', status.error);
+      }
+    });
+    return () => subscription.remove();
+  }, [audioPlaylist]);
+
+  useEffect(() => {
+    audioPlaylistRef.current = audioPlaylist;
+    playerRef.current = player;
     audioPlaylistRef.current.muted = true;
+    playerRef.current.volume = 1;
+  }, [audioPlaylist, player]);
+
+  useEffect(() => {
+    audioPlaylistRef.current.loop =
+      loopMode === 'track' ? 'single' : loopMode === 'playlist' ? 'all' : 'none';
+    playerRef.current.loop = loopMode === 'track';
+  }, [audioPlaylist, loopMode]);
+
+  useEffect(() => {
+    const item = audioQueue.tracks.find((track) => track.uri === audioQueue.selectedUri);
+    if (!item) return;
+
+    const trackIndex = audioQueue.tracks.findIndex((track) => track.uri === item.uri);
+    audioPlaylist.skipTo(trackIndex);
+    audioPlaylist.setActiveForLockScreen(
+      true,
+      {
+        title: getDisplayTitle(item),
+        artist: item.artist || getFilenameSearchTerms(item.name).artist || 'Fichier local',
+        artworkUrl: item.artworkUri,
+      },
+      {
+        showSeekBackward: true,
+        showSeekForward: true,
+        showNextTrack: true,
+        showPreviousTrack: true,
+        seekBackwardIntervalSeconds: 15,
+        seekForwardIntervalSeconds: 15,
+      },
+    );
+    audioPlaylist.play();
+  }, [audioPlaylist, audioQueue.selectedUri, audioQueue.tracks]);
+
+  useEffect(() => {
+    const subscription = audioPlaylist.addListener('trackChanged', ({ currentIndex }) => {
+      const item = playbackQueue.current.tracks[currentIndex];
+      if (!item) return;
+
+      playbackQueue.current = { ...playbackQueue.current, selectedUri: item.uri };
+      setSelectedUri(item.uri);
+      audioPlaylist.updateLockScreenMetadata({
+        title: getDisplayTitle(item),
+        artist: item.artist || getFilenameSearchTerms(item.name).artist || 'Fichier local',
+        artworkUrl: item.artworkUri,
+      });
+    });
+    return () => subscription.remove();
+  }, [audioPlaylist]);
+
+  useEffect(() => {
     if (selectedMedia?.kind !== 'audio') {
       player.pause();
       return;
     }
 
-    playerRef.current.volume = 1;
     player.replace(selectedMedia.uri);
-    if (audioPlaylistRef.current.playing) player.play();
-    else player.pause();
-  }, [audioPlaylist, player, selectedMedia?.kind, selectedMedia?.uri]);
+  }, [player, selectedMedia?.kind, selectedMedia?.uri]);
 
   useEffect(() => {
     if (selectedMedia?.kind !== 'audio') return;
@@ -863,9 +1353,9 @@ export default function App() {
     audioStatus.isLoaded,
     audioStatus.playing,
     player,
-    selectedMedia?.kind,
     playerStatus.currentTime,
     playerStatus.isLoaded,
+    selectedMedia?.kind,
   ]);
 
   useEffect(() => {
@@ -896,7 +1386,7 @@ export default function App() {
             count += 1;
           }
         }
-        return Math.max(0.06, Math.min(1, Math.sqrt(energy / Math.max(count, 1)) * 3));
+        return Math.max(0.06, Math.min(1, Math.sqrt(energy / Math.max(count, 1)) * 6));
       });
       setVisualizerLevels(levels);
     });
@@ -906,91 +1396,6 @@ export default function App() {
       player.setAudioSamplingEnabled(false);
     };
   }, [player, selectedMedia?.kind, visualizerEnabled]);
-
-  const scanDownloads = useCallback(async () => {
-    if (Platform.OS !== 'android') {
-      Alert.alert(
-        'Scan indisponible',
-        'Le scan automatique du dossier Téléchargements est disponible sur Android. Vous pouvez importer vos fichiers manuellement.',
-      );
-      return;
-    }
-
-    setIsScanning(true);
-    try {
-      const permission = await MediaLibrary.requestPermissionsAsync(false, ['audio', 'video']);
-      if (!permission.granted) {
-        Alert.alert(
-          'Accès aux médias refusé',
-          'Autorisez l’accès aux fichiers audio et vidéo pour détecter les MP3 et MP4 téléchargés.',
-        );
-        return;
-      }
-
-      const albums = await MediaLibrary.Album.getAll();
-      const downloadAlbums: MediaLibrary.Album[] = [];
-      for (const album of albums) {
-        const title = normalizeFolderName(await album.getTitle());
-        if (title.includes('download') || title.includes('telecharg')) {
-          downloadAlbums.push(album);
-        }
-      }
-
-      if (downloadAlbums.length === 0) {
-        Alert.alert(
-          'Dossier introuvable',
-          'Aucun dossier Téléchargements n’a été trouvé dans la médiathèque de l’appareil.',
-        );
-        return;
-      }
-
-      const downloadedAssets = (await Promise.all(
-        downloadAlbums.map((album) => album.getAssets()),
-      )).flat();
-      const addedAt = Date.now();
-      const downloadedFiles = await Promise.all(
-        downloadedAssets.map(async (asset): Promise<MediaFile | null> => {
-          const name = await asset.getFilename();
-          const kind = getMediaKind(name);
-          if (!kind) return null;
-          const uri = await asset.getUri();
-          const metadata = kind === 'audio' ? await extractId3Metadata(uri) : {};
-          return {
-            uri,
-            name,
-            kind,
-            addedAt,
-            ...metadata,
-          };
-        }),
-      );
-      const supportedFiles = downloadedFiles.filter((item): item is MediaFile => item !== null);
-
-      setMediaFiles((current) => {
-        const knownUris = new Set(current.map((item) => item.uri));
-        return [
-          ...current,
-          ...supportedFiles.filter((item) => !knownUris.has(item.uri)),
-        ];
-      });
-      if (supportedFiles.length === 0) {
-        Alert.alert('Aucun média trouvé', 'Le dossier Téléchargements ne contient aucun MP3 ou MP4.');
-      }
-    } catch (error) {
-      Alert.alert(
-        'Scan impossible',
-        error instanceof Error ? error.message : 'Une erreur inattendue est survenue.',
-      );
-    } finally {
-      setIsScanning(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (Platform.OS !== 'android') return;
-    const timer = setTimeout(() => void scanDownloads(), 0);
-    return () => clearTimeout(timer);
-  }, [scanDownloads]);
 
   useEffect(() => {
     let active = true;
@@ -1092,27 +1497,6 @@ export default function App() {
       selectedUri,
     };
   }, [loopMode, mediaFiles, playingPlaylistId, playlists, selectedUri]);
-
-  useEffect(() => {
-    audioPlaylistRef.current.loop =
-      loopMode === 'track' ? 'single' : loopMode === 'playlist' ? 'all' : 'none';
-  }, [loopMode]);
-
-  useEffect(() => {
-    const subscription = audioPlaylist.addListener('trackChanged', ({ currentIndex }) => {
-      const item = playbackQueue.current.tracks[currentIndex];
-      if (!item) return;
-
-      playbackQueue.current = { ...playbackQueue.current, selectedUri: item.uri };
-      setSelectedUri(item.uri);
-      audioPlaylist.updateLockScreenMetadata({
-        title: getDisplayTitle(item),
-        artist: item.artist || 'Fichier local',
-        artworkUrl: item.artworkUri,
-      });
-    });
-    return () => subscription.remove();
-  }, [audioPlaylist]);
 
   useEffect(() => {
     const subscription = videoPlayer.addListener('playToEnd', () => {
@@ -1307,8 +1691,26 @@ export default function App() {
             <Text style={styles.artworkSearchIcon}>✦</Text>
             <Text style={styles.artworkSearchText}>
               {isSearchingArtwork
-                ? `Recherche des pochettes… ${artworkSearchProgress}/${missingArtworkCount}`
+                ? `Recherche des pochettes… ${artworkSearchProgress}/${artworkSearchTotal}`
                 : `Rechercher les pochettes manquantes (${missingArtworkCount})`}
+            </Text>
+          </Pressable>
+        )}
+        {audioFileCount > 0 && (
+          <Pressable
+            accessibilityRole="button"
+            disabled={isSearchingArtwork}
+            onPress={repairExistingArtwork}
+            style={({ pressed }) => [
+              styles.artworkSearchButton,
+              (pressed || isSearchingArtwork) && styles.pressed,
+            ]}
+          >
+            <Text style={styles.artworkSearchIcon}>↻</Text>
+            <Text style={styles.artworkSearchText}>
+              {isSearchingArtwork
+                ? `Vérification des pochettes… ${artworkSearchProgress}/${artworkSearchTotal}`
+                : 'Corriger les pochettes existantes'}
             </Text>
           </Pressable>
         )}
@@ -1385,19 +1787,6 @@ export default function App() {
                 ))}
               </View>
             </View>
-            {Platform.OS === 'android' && (
-              <Pressable
-                accessibilityRole="button"
-                disabled={isScanning}
-                onPress={() => void scanDownloads()}
-                style={({ pressed }) => [styles.scanButton, pressed && styles.pressed]}
-              >
-                <Text style={styles.scanButtonText}>
-                  {isScanning ? 'Recherche dans Téléchargements…' : 'Actualiser Téléchargements'}
-                </Text>
-              </Pressable>
-            )}
-
             {visibleMedia.length === 0 ? (
               <View style={styles.emptyState}>
                 <Text style={styles.emptyIcon}>♫</Text>
@@ -2001,19 +2390,6 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.78,
-  },
-  scanButton: {
-    alignSelf: 'flex-start',
-    borderRadius: 12,
-    backgroundColor: '#1C1D25',
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    marginBottom: 13,
-  },
-  scanButtonText: {
-    color: '#C5C2C5',
-    fontSize: 11,
-    fontWeight: '600',
   },
   libraryHeader: {
     marginTop: 33,
