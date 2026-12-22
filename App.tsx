@@ -1,11 +1,12 @@
 import { StatusBar } from 'expo-status-bar';
 import {
+  requestRecordingPermissionsAsync,
   setAudioModeAsync,
   useAudioPlayer,
   useAudioPlayerStatus,
 } from 'expo-audio';
 import * as DocumentPicker from 'expo-document-picker';
-import { File } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as MediaLibrary from 'expo-media-library';
 import { VideoView, useVideoPlayer } from 'expo-video';
@@ -31,6 +32,9 @@ type MediaFile = {
   size?: number;
   addedAt?: number;
   artworkUri?: string;
+  title?: string;
+  artist?: string;
+  album?: string;
 };
 type Filter = 'all' | MediaKind;
 type SortMode = 'title' | 'added';
@@ -42,6 +46,8 @@ type Playlist = {
 };
 
 const PLAYLISTS_STORAGE_KEY = 'tempv2.playlists.v1';
+const ONLINE_ARTWORK_CACHE_KEY = 'tempv2.online-artwork.v1';
+const VISUALIZER_BAR_COUNT = 32;
 const ARTWORK_PALETTES = [
   { background: '#24344A', accent: '#7AB8C8', shade: '#5762A5' },
   { background: '#48333B', accent: '#E59C78', shade: '#AA596B' },
@@ -59,8 +65,15 @@ function isMediaFile(value: unknown): value is MediaFile {
     (file.kind === 'audio' || file.kind === 'video') &&
     (file.size === undefined || typeof file.size === 'number') &&
     (file.addedAt === undefined || typeof file.addedAt === 'number') &&
-    (file.artworkUri === undefined || typeof file.artworkUri === 'string')
+    (file.artworkUri === undefined || typeof file.artworkUri === 'string') &&
+    (file.title === undefined || typeof file.title === 'string') &&
+    (file.artist === undefined || typeof file.artist === 'string') &&
+    (file.album === undefined || typeof file.album === 'string')
   );
+}
+
+function getDisplayTitle(item: MediaFile) {
+  return item.title || item.name.replace(/\.[^.]+$/, '');
 }
 
 function isPlaylist(value: unknown): value is Playlist {
@@ -88,25 +101,6 @@ function getMediaKind(name: string): MediaKind | null {
   return null;
 }
 
-function encodeBase64(bytes: Uint8Array) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  let output = '';
-
-  for (let index = 0; index < bytes.length; index += 3) {
-    const first = bytes[index];
-    const second = bytes[index + 1];
-    const third = bytes[index + 2];
-    const value = (first << 16) | ((second ?? 0) << 8) | (third ?? 0);
-
-    output += alphabet[(value >> 18) & 63];
-    output += alphabet[(value >> 12) & 63];
-    output += index + 1 < bytes.length ? alphabet[(value >> 6) & 63] : '=';
-    output += index + 2 < bytes.length ? alphabet[value & 63] : '=';
-  }
-
-  return output;
-}
-
 function findNullByte(bytes: Uint8Array, start: number, utf16 = false) {
   for (let index = start; index < bytes.length; index += utf16 ? 2 : 1) {
     if (bytes[index] === 0 && (!utf16 || bytes[index + 1] === 0)) return index;
@@ -114,7 +108,19 @@ function findNullByte(bytes: Uint8Array, start: number, utf16 = false) {
   return bytes.length;
 }
 
-async function extractArtworkUri(uri: string) {
+type Id3Metadata = Pick<MediaFile, 'artworkUri' | 'title' | 'artist' | 'album'>;
+
+function decodeId3Text(frame: Uint8Array) {
+  if (frame.length < 2) return '';
+  const encoding = frame[0];
+  const data = frame.subarray(1);
+  const end = findNullByte(data, 0, encoding === 1 || encoding === 2);
+  const text = data.subarray(0, end);
+  const label = encoding === 0 ? 'iso-8859-1' : encoding === 1 ? 'utf-16' : encoding === 2 ? 'utf-16be' : 'utf-8';
+  return new TextDecoder(label).decode(text).replace(/^\uFEFF/, '').trim();
+}
+
+async function extractId3Metadata(uri: string): Promise<Id3Metadata> {
   let handle: ReturnType<File['open']> | undefined;
 
   try {
@@ -125,10 +131,10 @@ async function extractArtworkUri(uri: string) {
       header[0] !== 0x49 ||
       header[1] !== 0x44 ||
       header[2] !== 0x33 ||
-      header[3] < 3 ||
+      header[3] < 2 ||
       header[3] > 4
     ) {
-      return undefined;
+      return {};
     }
 
     const tagSize =
@@ -136,61 +142,300 @@ async function extractArtworkUri(uri: string) {
       ((header[7] & 0x7f) << 14) |
       ((header[8] & 0x7f) << 7) |
       (header[9] & 0x7f);
-    if (tagSize <= 0 || tagSize > 8 * 1024 * 1024) return undefined;
+    if (tagSize <= 0 || tagSize > 8 * 1024 * 1024) return {};
 
     const tag = await handle.readBytes(tagSize);
+    const metadata: Id3Metadata = {};
     let offset = 0;
 
-    while (offset + 10 <= tag.length) {
+    if (header[3] > 2 && (header[5] & 0x40)) {
+      const extendedSize =
+        header[3] === 4
+          ? ((tag[0] & 0x7f) << 21) |
+            ((tag[1] & 0x7f) << 14) |
+            ((tag[2] & 0x7f) << 7) |
+            (tag[3] & 0x7f)
+          : (tag[0] << 24) | (tag[1] << 16) | (tag[2] << 8) | tag[3];
+      offset = header[3] === 4 ? extendedSize : extendedSize + 4;
+    }
+
+    const frameHeaderSize = header[3] === 2 ? 6 : 10;
+    const frameIdLength = header[3] === 2 ? 3 : 4;
+    const titleFrameId = header[3] === 2 ? 'TT2' : 'TIT2';
+    const artistFrameId = header[3] === 2 ? 'TP1' : 'TPE1';
+    const albumFrameId = header[3] === 2 ? 'TAL' : 'TALB';
+    const artworkFrameId = header[3] === 2 ? 'PIC' : 'APIC';
+
+    while (offset + frameHeaderSize <= tag.length) {
       const frameId = String.fromCharCode(
-        tag[offset],
-        tag[offset + 1],
-        tag[offset + 2],
-        tag[offset + 3],
+        ...tag.subarray(offset, offset + frameIdLength),
       );
       const frameSize =
-        header[3] === 4
-          ? ((tag[offset + 4] & 0x7f) << 21) |
-            ((tag[offset + 5] & 0x7f) << 14) |
-            ((tag[offset + 6] & 0x7f) << 7) |
-            (tag[offset + 7] & 0x7f)
-          : (tag[offset + 4] << 24) |
-            (tag[offset + 5] << 16) |
-            (tag[offset + 6] << 8) |
-            tag[offset + 7];
+        header[3] === 2
+          ? (tag[offset + 3] << 16) | (tag[offset + 4] << 8) | tag[offset + 5]
+          : header[3] === 4
+            ? ((tag[offset + 4] & 0x7f) << 21) |
+              ((tag[offset + 5] & 0x7f) << 14) |
+              ((tag[offset + 6] & 0x7f) << 7) |
+              (tag[offset + 7] & 0x7f)
+            :
+              (tag[offset + 4] << 24) |
+              (tag[offset + 5] << 16) |
+              (tag[offset + 6] << 8) |
+              tag[offset + 7];
 
-      if (frameSize <= 0 || offset + 10 + frameSize > tag.length) break;
+      if (frameSize <= 0 || offset + frameHeaderSize + frameSize > tag.length) break;
 
-      if (frameId === 'APIC') {
-        const payload = tag.subarray(offset + 10, offset + 10 + frameSize);
+      const payload = tag.subarray(offset + frameHeaderSize, offset + frameHeaderSize + frameSize);
+      if (frameId === titleFrameId) metadata.title = decodeId3Text(payload);
+      if (frameId === artistFrameId) metadata.artist = decodeId3Text(payload);
+      if (frameId === albumFrameId) metadata.album = decodeId3Text(payload);
+
+      if (frameId === artworkFrameId) {
         const textEncoding = payload[0];
         let cursor = 1;
-        const mimeEnd = findNullByte(payload, cursor);
-        const mimeBytes = payload.subarray(cursor, mimeEnd);
-        const mime = String.fromCharCode(...mimeBytes) || 'image/jpeg';
-        cursor = mimeEnd + 1;
-        if (cursor >= payload.length) return undefined;
+        let mime = 'image/jpeg';
+        if (header[3] === 2) {
+          const format = String.fromCharCode(...payload.subarray(cursor, cursor + 3));
+          mime = format === 'PNG' ? 'image/png' : 'image/jpeg';
+          cursor += 3;
+        } else {
+          const mimeEnd = findNullByte(payload, cursor);
+          const mimeBytes = payload.subarray(cursor, mimeEnd);
+          const detectedMime = String.fromCharCode(...mimeBytes);
+          if (/^image\/[a-z0-9.+-]+$/i.test(detectedMime)) mime = detectedMime;
+          cursor = mimeEnd + 1;
+        }
+        if (cursor >= payload.length) break;
         cursor += 1;
 
         const utf16 = textEncoding === 1 || textEncoding === 2;
         const descriptionEnd = findNullByte(payload, cursor, utf16);
         cursor = descriptionEnd + (utf16 ? 2 : 1);
         const imageBytes = payload.subarray(cursor);
-        if (imageBytes.length === 0 || imageBytes.length > 2 * 1024 * 1024) {
-          return undefined;
+        if (imageBytes.length > 0 && imageBytes.length <= 2 * 1024 * 1024) {
+          try {
+            metadata.artworkUri = await storeArtworkBytes(imageBytes, mime, `embedded|${uri}`);
+          } catch (error) {
+            console.warn('Impossible de conserver la pochette intégrée.', error);
+          }
         }
-        return `data:${mime};base64,${encodeBase64(imageBytes)}`;
       }
 
-      offset += 10 + frameSize;
+      offset += frameHeaderSize + frameSize;
     }
+    return metadata;
   } catch {
-    return undefined;
+    return {};
   } finally {
     handle?.close();
   }
+}
 
-  return undefined;
+const onlineArtworkCache = new Map<string, string | null>();
+let onlineArtworkCacheLoad: Promise<void> | null = null;
+let musicBrainzRequestChain: Promise<void> = Promise.resolve();
+let lastMusicBrainzRequestAt = 0;
+const artworkDirectory = new Directory(Paths.document, 'artwork');
+
+async function loadOnlineArtworkCache() {
+  if (!onlineArtworkCacheLoad) {
+    onlineArtworkCacheLoad = (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(ONLINE_ARTWORK_CACHE_KEY);
+        if (stored === null) return;
+        const parsed: unknown = JSON.parse(stored);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        for (const [key, value] of Object.entries(parsed)) {
+          if (typeof value === 'string' || value === null) onlineArtworkCache.set(key, value);
+        }
+      } catch (error) {
+        console.warn('Pochettes en cache indisponibles.', error);
+      }
+    })();
+  }
+  await onlineArtworkCacheLoad;
+}
+
+async function saveOnlineArtworkCache() {
+  try {
+    await AsyncStorage.setItem(
+      ONLINE_ARTWORK_CACHE_KEY,
+      JSON.stringify(Object.fromEntries(onlineArtworkCache)),
+    );
+  } catch (error) {
+    console.warn('Impossible de conserver le cache des pochettes.', error);
+  }
+}
+
+function requestMusicBrainz(url: string) {
+  const request = musicBrainzRequestChain.then(async () => {
+    const delay = Math.max(0, 1100 - (Date.now() - lastMusicBrainzRequestAt));
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    lastMusicBrainzRequestAt = Date.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'TempV2/1.2.0 (https://github.com/Ratatosk77/TempoV2)' },
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`MusicBrainz a répondu ${response.status}.`);
+      return response;
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+  musicBrainzRequestChain = request.then(() => undefined, () => undefined);
+  return request;
+}
+
+function getFilenameSearchTerms(name: string) {
+  const title = name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').trim();
+  const separator = title.match(/\s[-–—]\s/);
+  if (!separator || separator.index === undefined) return { title, artist: '' };
+  return {
+    artist: title.slice(0, separator.index).trim(),
+    title: title.slice(separator.index + separator[0].length).trim(),
+  };
+}
+
+function getArtworkCacheFilename(key: string, extension: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash = Math.imul(hash ^ key.charCodeAt(index), 16777619);
+  }
+  return `cover-${(hash >>> 0).toString(16)}.${extension}`;
+}
+
+async function storeArtworkBytes(bytes: Uint8Array, mime: string, key: string) {
+  artworkDirectory.create({ intermediates: true, idempotent: true });
+  const extension = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+  const file = new File(artworkDirectory, getArtworkCacheFilename(key, extension));
+  if (!file.exists || file.size !== bytes.length) {
+    file.create({ intermediates: true, overwrite: true });
+    await file.write(bytes);
+  }
+  if (!file.exists) throw new Error('La pochette n’a pas été écrite sur le stockage local.');
+  return file.uri;
+}
+
+async function findOnlineArtwork(item: MediaFile) {
+  const filenameTerms = getFilenameSearchTerms(item.name);
+  const title = item.title || filenameTerms.title;
+  const artist = item.artist || filenameTerms.artist;
+  if (!title) return undefined;
+
+  const cacheKey = [artist, title, item.album ?? '']
+    .map((part) => part.trim().toLocaleLowerCase())
+    .join('|');
+  await loadOnlineArtworkCache();
+  if (onlineArtworkCache.has(cacheKey)) {
+    const cachedUri = onlineArtworkCache.get(cacheKey);
+    if (!cachedUri) return undefined;
+    try {
+      if (new File(cachedUri).exists) return cachedUri;
+      onlineArtworkCache.delete(cacheKey);
+    } catch (error) {
+      console.warn('Pochette locale illisible.', error);
+      onlineArtworkCache.delete(cacheKey);
+    }
+  }
+
+  const escapeQuery = (value: string) => value.replace(/["\\]/g, '\\$&');
+  const releaseIds: string[] = [];
+
+  try {
+    if (item.album) {
+      const releaseQuery = [
+        `release:"${escapeQuery(item.album)}"`,
+        artist ? `artist:"${escapeQuery(artist)}"` : '',
+      ].filter(Boolean).join(' AND ');
+      const releaseResponse = await requestMusicBrainz(
+        `https://musicbrainz.org/ws/2/release/?query=${encodeURIComponent(releaseQuery)}&fmt=json&limit=3`,
+      );
+      const releaseData = (await releaseResponse.json()) as {
+        releases?: { id: string; score?: number }[];
+      };
+      releaseIds.push(
+        ...(releaseData.releases ?? [])
+          .filter((release) => (release.score ?? 0) >= (artist ? 70 : 90))
+          .map((release) => release.id),
+      );
+    }
+
+    if (releaseIds.length === 0) {
+      const recordingQuery = [
+        `recording:"${escapeQuery(title)}"`,
+        artist ? `artist:"${escapeQuery(artist)}"` : '',
+      ].filter(Boolean).join(' AND ');
+      const recordingResponse = await requestMusicBrainz(
+        `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(recordingQuery)}&fmt=json&limit=3`,
+      );
+      const recordingData = (await recordingResponse.json()) as {
+        recordings?: { id: string; score?: number; releases?: { id: string }[] }[];
+      };
+      const minimumScore = artist ? 70 : 90;
+      const recording = (recordingData.recordings ?? []).find(
+        (result) => (result.score ?? 0) >= minimumScore,
+      );
+      releaseIds.push(...(recording?.releases ?? []).map((release) => release.id));
+
+      if (recording && releaseIds.length === 0) {
+        const detailResponse = await requestMusicBrainz(
+          `https://musicbrainz.org/ws/2/recording/${recording.id}?inc=releases&fmt=json`,
+        );
+        const detailData = (await detailResponse.json()) as {
+          releases?: { id: string }[];
+        };
+        releaseIds.push(...(detailData.releases ?? []).map((release) => release.id));
+      }
+    }
+
+    for (const releaseId of [...new Set(releaseIds)].slice(0, 3)) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      let response: Response;
+      try {
+        response = await fetch(`https://coverartarchive.org/release/${releaseId}`, {
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (response.status === 404) continue;
+      if (!response.ok) throw new Error(`Cover Art Archive a répondu ${response.status}.`);
+      const coverData = (await response.json()) as {
+          images?: {
+            front?: boolean;
+            image?: string;
+            thumbnails?: Record<string, string>;
+          }[];
+        };
+      const cover = coverData.images?.find((image) => image.front) ?? coverData.images?.[0];
+      const coverUri = cover?.thumbnails?.['500'] ?? cover?.thumbnails?.large ?? cover?.image;
+      if (coverUri?.startsWith('https://')) {
+        artworkDirectory.create({ intermediates: true, idempotent: true });
+        const extension = new URL(coverUri).pathname.match(/\.(png|webp|jpe?g)$/i)?.[1] ?? 'jpg';
+        const localCover = new File(artworkDirectory, getArtworkCacheFilename(cacheKey, extension));
+        if (!localCover.exists) {
+          await File.downloadFileAsync(coverUri, localCover, { idempotent: true });
+        }
+        if (!localCover.exists) throw new Error('La pochette n’a pas pu être enregistrée localement.');
+        onlineArtworkCache.set(cacheKey, localCover.uri);
+        await saveOnlineArtworkCache();
+        return localCover.uri;
+      }
+    }
+
+    onlineArtworkCache.set(cacheKey, null);
+    await saveOnlineArtworkCache();
+    return undefined;
+  } catch (error) {
+    console.warn('Recherche de pochette en ligne impossible.', error);
+    return undefined;
+  }
 }
 
 function getArtworkPalette(name: string) {
@@ -288,6 +533,10 @@ export default function App() {
   const [draftTrackUris, setDraftTrackUris] = useState<string[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [loopMode, setLoopMode] = useState<LoopMode>('off');
+  const [visualizerEnabled, setVisualizerEnabled] = useState(false);
+  const [visualizerLevels, setVisualizerLevels] = useState<number[]>(
+    () => Array(VISUALIZER_BAR_COUNT).fill(0.06),
+  );
   const player = useAudioPlayer(null);
   const audioStatus = useAudioPlayerStatus(player);
   const videoPlayer = useVideoPlayer(null);
@@ -300,6 +549,7 @@ export default function App() {
   });
   const awaitingAudioStart = useRef(false);
   const lastFinishedUri = useRef<string | null>(null);
+  const lastVisualizerUpdateAt = useRef(0);
   const selectedMedia =
     mediaFiles.find((item) => item.uri === selectedUri) ??
     playlists.flatMap((playlist) => playlist.tracks).find((item) => item.uri === selectedUri) ??
@@ -309,7 +559,7 @@ export default function App() {
     const filtered = mediaFiles.filter((item) => filter === 'all' || item.kind === filter);
     return filtered.sort((first, second) => {
       if (sortMode === 'title') {
-        return first.name.localeCompare(second.name, 'fr', {
+        return getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
           numeric: true,
           sensitivity: 'base',
         });
@@ -320,6 +570,18 @@ export default function App() {
   const progress = audioStatus.duration
     ? Math.min(audioStatus.currentTime / audioStatus.duration, 1)
     : 0;
+  const lookupMissingArtwork = useCallback(async (items: MediaFile[]) => {
+    for (const item of items) {
+      if (item.kind !== 'audio' || item.artworkUri) continue;
+      const artworkUri = await findOnlineArtwork(item);
+      if (!artworkUri) continue;
+      setMediaFiles((current) =>
+        current.map((media) =>
+          media.uri === item.uri && !media.artworkUri ? { ...media, artworkUri } : media,
+        ),
+      );
+    }
+  }, []);
 
   const playMedia = useCallback(
     (item: MediaFile, playlistId: string | null = null) => {
@@ -337,7 +599,7 @@ export default function App() {
         player.replace(item.uri);
         player.setActiveForLockScreen(
           true,
-          { title: item.name, artist: 'Tempo · Fichier local' },
+          { title: getDisplayTitle(item), artist: item.artist || 'Fichier local' },
           {
             showSeekBackward: true,
             showSeekForward: true,
@@ -356,6 +618,33 @@ export default function App() {
     },
     [player, videoPlayer],
   );
+
+  const playAdjacentTrack = (direction: -1 | 1) => {
+    const playlist = playlists.find((item) => item.id === playingPlaylistId);
+    const queue = playlist
+      ? playlist.tracks
+      : mediaFiles
+          .filter((item) => item.kind === 'audio')
+          .slice()
+          .sort((first, second) =>
+            sortMode === 'title'
+              ? getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
+                  numeric: true,
+                  sensitivity: 'base',
+                })
+              : (second.addedAt ?? 0) - (first.addedAt ?? 0),
+          );
+    const currentIndex = queue.findIndex((item) => item.uri === selectedUri);
+    if (currentIndex < 0 || queue.length < 2) return;
+
+    let nextIndex = currentIndex + direction;
+    if (nextIndex < 0 || nextIndex >= queue.length) {
+      if (loopMode !== 'playlist') return;
+      nextIndex = (nextIndex + queue.length) % queue.length;
+    }
+
+    playMedia(queue[nextIndex], playlist?.id ?? null);
+  };
 
   useEffect(() => {
     let active = true;
@@ -383,6 +672,45 @@ export default function App() {
       Alert.alert('Lecture impossible', audioStatus.error);
     }
   }, [audioStatus.error]);
+
+  useEffect(() => {
+    if (!visualizerEnabled || selectedMedia?.kind !== 'audio') {
+      player.setAudioSamplingEnabled(false);
+      return;
+    }
+
+    player.setAudioSamplingEnabled(true);
+    const subscription = player.addListener('audioSampleUpdate', (sample) => {
+      const now = Date.now();
+      if (now - lastVisualizerUpdateAt.current < 80) return;
+      lastVisualizerUpdateAt.current = now;
+      const channels = sample.channels.map((channel) => channel.frames);
+      if (channels.length === 0) return;
+      const frameCount = Math.min(...channels.map((frames) => frames.length));
+      if (frameCount === 0) return;
+
+      const levels = Array.from({ length: VISUALIZER_BAR_COUNT }, (_, index) => {
+        const start = Math.floor((index * frameCount) / VISUALIZER_BAR_COUNT);
+        const end = Math.max(start + 1, Math.floor(((index + 1) * frameCount) / VISUALIZER_BAR_COUNT));
+        let energy = 0;
+        let count = 0;
+        for (const frames of channels) {
+          for (let frame = start; frame < end; frame += 1) {
+            const value = frames[frame] ?? 0;
+            energy += value * value;
+            count += 1;
+          }
+        }
+        return Math.max(0.06, Math.min(1, Math.sqrt(energy / Math.max(count, 1)) * 3));
+      });
+      setVisualizerLevels(levels);
+    });
+
+    return () => {
+      subscription.remove();
+      player.setAudioSamplingEnabled(false);
+    };
+  }, [player, selectedMedia?.kind, visualizerEnabled]);
 
   const scanDownloads = useCallback(async () => {
     if (Platform.OS !== 'android') {
@@ -431,12 +759,13 @@ export default function App() {
           const kind = getMediaKind(name);
           if (!kind) return null;
           const uri = await asset.getUri();
+          const metadata = kind === 'audio' ? await extractId3Metadata(uri) : {};
           return {
             uri,
             name,
             kind,
             addedAt,
-            artworkUri: kind === 'audio' ? await extractArtworkUri(uri) : undefined,
+            ...metadata,
           };
         }),
       );
@@ -449,6 +778,7 @@ export default function App() {
           ...supportedFiles.filter((item) => !knownUris.has(item.uri)),
         ];
       });
+      void lookupMissingArtwork(supportedFiles);
 
       if (supportedFiles.length === 0) {
         Alert.alert('Aucun média trouvé', 'Le dossier Téléchargements ne contient aucun MP3 ou MP4.');
@@ -461,7 +791,7 @@ export default function App() {
     } finally {
       setIsScanning(false);
     }
-  }, []);
+  }, [lookupMissingArtwork]);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -497,7 +827,11 @@ export default function App() {
     try {
       const playlistsForStorage = updatedPlaylists.map(({ tracks, ...playlist }) => ({
         ...playlist,
-        tracks: tracks.map(({ artworkUri, ...track }) => track),
+        tracks: tracks.map(({ artworkUri, ...track }) =>
+          artworkUri && !artworkUri.startsWith('data:')
+            ? { ...track, artworkUri }
+            : track,
+        ),
       }));
       await AsyncStorage.setItem(PLAYLISTS_STORAGE_KEY, JSON.stringify(playlistsForStorage));
       setPlaylists(updatedPlaylists);
@@ -674,13 +1008,14 @@ export default function App() {
           unsupported.push(asset.name);
           continue;
         }
+        const metadata = kind === 'audio' ? await extractId3Metadata(asset.uri) : {};
         imported.push({
           uri: asset.uri,
           name: asset.name,
           kind,
           size: asset.size,
           addedAt,
-          artworkUri: kind === 'audio' ? await extractArtworkUri(asset.uri) : undefined,
+          ...metadata,
         });
       }
 
@@ -697,6 +1032,7 @@ export default function App() {
           return [...current, ...imported.filter((item) => !knownUris.has(item.uri))];
         });
         if (!selectedUri) playMedia(imported[0]);
+        void lookupMissingArtwork(imported);
       }
     } catch (error) {
       Alert.alert(
@@ -724,6 +1060,36 @@ export default function App() {
     if (!audioStatus.duration || width <= 0) return;
     const position = Math.max(0, Math.min(locationX / width, 1));
     void player.seekTo(position * audioStatus.duration);
+  };
+
+  const toggleVisualizer = async () => {
+    if (visualizerEnabled) {
+      setVisualizerEnabled(false);
+      return;
+    }
+    if (!player.isAudioSamplingSupported) {
+      Alert.alert('Visualiseur indisponible', 'La visualisation audio n’est pas prise en charge sur cet appareil.');
+      return;
+    }
+
+    try {
+      if (Platform.OS === 'android') {
+        const permission = await requestRecordingPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert(
+            'Autorisation requise',
+            'Android demande l’autorisation audio pour analyser le signal de lecture. Les fichiers ne sont pas envoyés.',
+          );
+          return;
+        }
+      }
+      setVisualizerEnabled(true);
+    } catch (error) {
+      Alert.alert(
+        'Visualiseur indisponible',
+        error instanceof Error ? error.message : 'Impossible d’activer l’analyse audio.',
+      );
+    }
   };
 
   return (
@@ -889,9 +1255,10 @@ export default function App() {
                     >
                       <TrackArtwork item={item} />
                       <View style={styles.trackInfo}>
-                        <Text numberOfLines={1} style={styles.trackName}>{item.name}</Text>
+                        <Text numberOfLines={1} style={styles.trackName}>{getDisplayTitle(item)}</Text>
                         <Text style={styles.trackMeta}>
-                          {item.kind === 'audio' ? 'AUDIO · MP3' : 'VIDÉO · MP4'}
+                          {item.kind === 'audio' ? item.artist || 'AUDIO · MP3' : 'VIDÉO · MP4'}
+                          {item.album && item.artist ? ` · ${item.album}` : ''}
                           {item.size ? ` · ${(item.size / (1024 * 1024)).toFixed(1)} Mo` : ''}
                         </Text>
                       </View>
@@ -937,7 +1304,7 @@ export default function App() {
                     >
                       <TrackArtwork item={item} />
                       <Text numberOfLines={1} style={[styles.trackName, styles.draftTrackName]}>
-                        {item.name}
+                        {getDisplayTitle(item)}
                       </Text>
                       <Text style={styles.trackIndex}>{isIncluded ? '✓' : '+'}</Text>
                     </Pressable>
@@ -1002,7 +1369,7 @@ export default function App() {
                         artworkUri={mediaFiles.find((media) => media.uri === item.uri)?.artworkUri}
                       />
                       <View style={styles.trackInfo}>
-                        <Text numberOfLines={1} style={styles.trackName}>{item.name}</Text>
+                        <Text numberOfLines={1} style={styles.trackName}>{getDisplayTitle(item)}</Text>
                         <Text style={styles.trackMeta}>{`PISTE ${index + 1}`}</Text>
                       </View>
                     </Pressable>
@@ -1091,8 +1458,14 @@ export default function App() {
             ) : (
               <>
                 <TrackArtwork item={selectedMedia} large />
-                <Text numberOfLines={1} style={styles.nowPlayingTitle}>{selectedMedia.name}</Text>
-                <Text style={styles.nowPlayingArtist}>Fichier local</Text>
+                <Text numberOfLines={1} style={styles.nowPlayingTitle}>
+                  {getDisplayTitle(selectedMedia)}
+                </Text>
+                <Text style={styles.nowPlayingArtist}>
+                  {selectedMedia.artist && selectedMedia.album
+                    ? `${selectedMedia.artist} · ${selectedMedia.album}`
+                    : selectedMedia.artist || selectedMedia.album || 'Fichier local'}
+                </Text>
                 <Pressable
                   accessibilityRole="adjustable"
                   accessibilityLabel="Position dans le morceau"
@@ -1105,6 +1478,27 @@ export default function App() {
                 <View style={styles.timeRow}>
                   <Text style={styles.timeText}>{formatTime(audioStatus.currentTime)}</Text>
                   <Text style={styles.timeText}>{formatTime(audioStatus.duration)}</Text>
+                </View>
+                <View style={styles.visualizerHeader}>
+                  <Text style={styles.visualizerLabel}>VISUALISEUR</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: visualizerEnabled }}
+                    onPress={() => void toggleVisualizer()}
+                    style={styles.visualizerToggle}
+                  >
+                    <Text style={styles.visualizerToggleText}>
+                      {visualizerEnabled ? 'Désactiver' : 'Activer'}
+                    </Text>
+                  </Pressable>
+                </View>
+                <View accessible accessibilityLabel="Visualiseur audio" style={styles.visualizer}>
+                  {visualizerLevels.map((level, index) => (
+                    <View
+                      key={index}
+                      style={[styles.visualizerBar, { height: Math.max(4, level * 58) }]}
+                    />
+                  ))}
                 </View>
                 <View style={styles.loopModes}>
                   {([
@@ -1145,6 +1539,14 @@ export default function App() {
                 <View style={styles.controls}>
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel="Morceau précédent"
+                    onPress={() => playAdjacentTrack(-1)}
+                    style={styles.skipButton}
+                  >
+                    <Text style={styles.skipText}>|◀</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
                     accessibilityLabel="Reculer de 15 secondes"
                     onPress={() => void player.seekTo(Math.max(0, audioStatus.currentTime - 15))}
                     style={styles.skipButton}
@@ -1169,12 +1571,22 @@ export default function App() {
                   >
                     <Text style={styles.skipText}>15↷</Text>
                   </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Morceau suivant"
+                    onPress={() => playAdjacentTrack(1)}
+                    style={styles.skipButton}
+                  >
+                    <Text style={styles.skipText}>▶|</Text>
+                  </Pressable>
                 </View>
               </>
             )}
           </View>
         )}
-        <Text style={styles.footer}>Vos fichiers restent sur votre appareil.</Text>
+        <Text style={styles.footer}>
+          Lecture hors ligne · Les pochettes trouvées sont conservées sur l’appareil.
+        </Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -1774,6 +2186,41 @@ const styles = StyleSheet.create({
     color: '#8E8D97',
     fontSize: 10,
     fontVariant: ['tabular-nums'],
+  },
+  visualizerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 16,
+  },
+  visualizerLabel: {
+    color: '#777984',
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+  },
+  visualizerToggle: {
+    borderRadius: 10,
+    backgroundColor: '#292932',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  visualizerToggleText: {
+    color: '#E8E4E2',
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  visualizer: {
+    height: 66,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 5,
+  },
+  visualizerBar: {
+    width: 5,
+    borderRadius: 3,
+    backgroundColor: '#F17859',
   },
   controls: {
     flexDirection: 'row',

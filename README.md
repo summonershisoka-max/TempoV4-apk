@@ -11,12 +11,16 @@ Lecteur mobile de fichiers audio MP3 et de vidéos MP4, construit avec Expo et R
 - Création, modification et suppression de playlists conservées sur l’appareil
 - Pochettes intégrées des MP3, avec visuel de remplacement si aucune image n’est présente
 - Lecture audio avec pause, reprise, avance/recul de 15 secondes et recherche
+- Navigation vers le morceau précédent ou suivant
 - Lecture successive des pistes d’une playlist, audio ou vidéo
 - Boucle du morceau en cours ou boucle complète de la playlist
 - Détection des MP3 et MP4 du dossier Téléchargements sur Android
+- Visualiseur audio en temps réel à partir du signal du morceau
+- Recherche de pochettes sur MusicBrainz et Cover Art Archive si le MP3 n’en contient pas
+- Pochettes trouvées téléchargées dans le stockage privé pour rester visibles hors ligne
 - Lecture audio en arrière-plan et contrôles sur l’écran de verrouillage Android
 - Lecture vidéo avec commandes natives
-- Lecture locale : les fichiers ne sont pas envoyés à un serveur
+- Les fichiers audio ne sont jamais envoyés; seuls les noms de fichier et métadonnées peuvent être recherchés en ligne
 
 ## Démarrer
 
@@ -28,3 +32,5 @@ npx expo start
 Ouvrez ensuite le projet sur un appareil ou un émulateur via Expo. Le scan de
 Téléchargements et ses permissions nécessitent une compilation native Android ;
 sur iOS, les fichiers restent accessibles via le bouton d’import.
+Le visualiseur Android demande l’autorisation audio uniquement lorsqu’il est activé;
+il analyse le signal lu et n’enregistre pas le microphone.
