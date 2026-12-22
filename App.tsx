@@ -4,6 +4,8 @@ import {
   setAudioModeAsync,
   useAudioPlayer,
   useAudioPlayerStatus,
+  useAudioPlaylist,
+  useAudioPlaylistStatus,
 } from 'expo-audio';
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, Paths } from 'expo-file-system';
@@ -74,6 +76,17 @@ function isMediaFile(value: unknown): value is MediaFile {
 
 function getDisplayTitle(item: MediaFile) {
   return item.title || item.name.replace(/\.[^.]+$/, '');
+}
+
+function getArtistArtworkCacheKey(artist: string) {
+  const normalizedArtist = normalizeFolderName(artist).replace(/[^a-z0-9]+/g, '');
+  return normalizedArtist ? `artist:${normalizedArtist}` : null;
+}
+
+function hasSameArtist(first: MediaFile, second: MediaFile) {
+  const firstArtist = first.artist ? getArtistArtworkCacheKey(first.artist) : null;
+  const secondArtist = second.artist ? getArtistArtworkCacheKey(second.artist) : null;
+  return firstArtist !== null && firstArtist === secondArtist;
 }
 
 function isPlaylist(value: unknown): value is Playlist {
@@ -330,16 +343,17 @@ async function findOnlineArtwork(item: MediaFile) {
     .map((part) => part.trim().toLocaleLowerCase())
     .join('|');
   await loadOnlineArtworkCache();
-  if (onlineArtworkCache.has(cacheKey)) {
-    const cachedUri = onlineArtworkCache.get(cacheKey);
-    if (cachedUri) {
-      try {
-        if (new File(cachedUri).exists) return cachedUri;
-      } catch (error) {
-        console.warn('Pochette locale illisible.', error);
-      }
-      onlineArtworkCache.delete(cacheKey);
+  const artistCacheKey = artist ? getArtistArtworkCacheKey(artist) : null;
+  for (const key of [cacheKey, artistCacheKey]) {
+    if (!key) continue;
+    const cachedUri = onlineArtworkCache.get(key);
+    if (!cachedUri) continue;
+    try {
+      if (new File(cachedUri).exists) return cachedUri;
+    } catch (error) {
+      console.warn('Pochette locale illisible.', error);
     }
+    onlineArtworkCache.delete(key);
   }
 
   const escapeQuery = (value: string) => value.replace(/["\\]/g, '\\$&');
@@ -424,6 +438,7 @@ async function findOnlineArtwork(item: MediaFile) {
         }
         if (!localCover.exists) throw new Error('La pochette n’a pas pu être enregistrée localement.');
         onlineArtworkCache.set(cacheKey, localCover.uri);
+        if (artistCacheKey) onlineArtworkCache.set(artistCacheKey, localCover.uri);
         await saveOnlineArtworkCache();
         return localCover.uri;
       }
@@ -522,6 +537,7 @@ export default function App() {
   const [sortMode, setSortMode] = useState<SortMode>('added');
   const [progressWidth, setProgressWidth] = useState(0);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const playlistsRef = useRef(playlists);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [playingPlaylistId, setPlayingPlaylistId] = useState<string | null>(null);
   const [showPlaylists, setShowPlaylists] = useState(false);
@@ -537,8 +553,13 @@ export default function App() {
   const [visualizerLevels, setVisualizerLevels] = useState<number[]>(
     () => Array(VISUALIZER_BAR_COUNT).fill(0.06),
   );
+  const audioPlaylist = useAudioPlaylist({ sources: [] });
+  const audioPlaylistRef = useRef(audioPlaylist);
+  const audioStatus = useAudioPlaylistStatus(audioPlaylist);
+  // The playlist owns lock-screen track actions; the player provides audible output and samples.
   const player = useAudioPlayer(null);
-  const audioStatus = useAudioPlayerStatus(player);
+  const playerRef = useRef(player);
+  const playerStatus = useAudioPlayerStatus(player);
   const videoPlayer = useVideoPlayer(null);
   const playbackQueue = useRef({
     loopMode,
@@ -546,9 +567,8 @@ export default function App() {
     playingPlaylistId,
     playlists,
     selectedUri,
+    tracks: [] as MediaFile[],
   });
-  const awaitingAudioStart = useRef(false);
-  const lastFinishedUri = useRef<string | null>(null);
   const lastVisualizerUpdateAt = useRef(0);
   const selectedMedia =
     mediaFiles.find((item) => item.uri === selectedUri) ??
@@ -573,6 +593,53 @@ export default function App() {
   const progress = audioStatus.duration
     ? Math.min(audioStatus.currentTime / audioStatus.duration, 1)
     : 0;
+  const savePlaylists = useCallback(async (updatedPlaylists: Playlist[]) => {
+    try {
+      const playlistsForStorage = updatedPlaylists.map(({ tracks, ...playlist }) => ({
+        ...playlist,
+        tracks: tracks.map(({ artworkUri, ...track }) =>
+          artworkUri && !artworkUri.startsWith('data:')
+            ? { ...track, artworkUri }
+            : track,
+        ),
+      }));
+      await AsyncStorage.setItem(PLAYLISTS_STORAGE_KEY, JSON.stringify(playlistsForStorage));
+      playlistsRef.current = updatedPlaylists;
+      setPlaylists(updatedPlaylists);
+      return true;
+    } catch (error) {
+      Alert.alert(
+        'Enregistrement impossible',
+        error instanceof Error ? error.message : 'Une erreur inattendue est survenue.',
+      );
+      return false;
+    }
+  }, []);
+
+  const applyArtworkToRelatedTracks = useCallback(async (item: MediaFile, artworkUri: string) => {
+    const matches = (track: MediaFile) =>
+      track.uri === item.uri || hasSameArtist(item, track);
+    setMediaFiles((current) =>
+      current.map((track) =>
+        matches(track) && !track.artworkUri ? { ...track, artworkUri } : track,
+      ),
+    );
+
+    const updatedPlaylists = playlistsRef.current.map((playlist) => ({
+      ...playlist,
+      tracks: playlist.tracks.map((track) =>
+        matches(track) && !track.artworkUri ? { ...track, artworkUri } : track,
+      ),
+    }));
+    if (updatedPlaylists.some((playlist, index) =>
+      playlist.tracks.some((track, trackIndex) =>
+        track.artworkUri !== playlistsRef.current[index]?.tracks[trackIndex]?.artworkUri,
+      ),
+    )) {
+      await savePlaylists(updatedPlaylists);
+    }
+  }, [savePlaylists]);
+
   const lookupMissingArtwork = useCallback(async (items: MediaFile[]) => {
     const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
     let found = 0;
@@ -582,17 +649,13 @@ export default function App() {
       const artworkUri = await findOnlineArtwork(item);
       if (artworkUri) {
         found += 1;
-        setMediaFiles((current) =>
-          current.map((media) =>
-            media.uri === item.uri && !media.artworkUri ? { ...media, artworkUri } : media,
-          ),
-        );
+        await applyArtworkToRelatedTracks(item, artworkUri);
       }
       setArtworkSearchProgress(index + 1);
     }
 
     return { found, total: missingArtwork.length };
-  }, []);
+  }, [applyArtworkToRelatedTracks]);
 
   const searchMissingArtwork = async (items: MediaFile[] = mediaFiles) => {
     const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
@@ -634,65 +697,72 @@ export default function App() {
 
   const playMedia = useCallback(
     (item: MediaFile, playlistId: string | null = null) => {
+      const playlist = playlists.find((candidate) => candidate.id === playlistId);
+      const queue = playlist
+        ? playlist.tracks.filter((track) => track.kind === 'audio')
+        : mediaFiles
+            .filter((track) => track.kind === 'audio')
+            .slice()
+            .sort((first, second) =>
+              sortMode === 'title'
+                ? getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
+                    numeric: true,
+                    sensitivity: 'base',
+                  })
+                : (second.addedAt ?? 0) - (first.addedAt ?? 0),
+            );
+      if (item.kind === 'audio' && !queue.some((track) => track.uri === item.uri)) {
+        queue.push(item);
+      }
+      const trackIndex = queue.findIndex((track) => track.uri === item.uri);
       playbackQueue.current = {
         ...playbackQueue.current,
         playingPlaylistId: playlistId,
         selectedUri: item.uri,
+        tracks: queue,
       };
-      lastFinishedUri.current = null;
-      awaitingAudioStart.current = item.kind === 'audio';
       setSelectedUri(item.uri);
       setPlayingPlaylistId(playlistId);
       if (item.kind === 'audio') {
         videoPlayer.pause();
-        player.replace(item.uri);
-        player.setActiveForLockScreen(
+        audioPlaylistRef.current.pause();
+        audioPlaylistRef.current.clear();
+        for (const track of queue) audioPlaylistRef.current.add(track.uri);
+        audioPlaylistRef.current.loop =
+          loopMode === 'track' ? 'single' : loopMode === 'playlist' ? 'all' : 'none';
+        audioPlaylistRef.current.skipTo(Math.max(trackIndex, 0));
+        audioPlaylistRef.current.setActiveForLockScreen(
           true,
-          { title: getDisplayTitle(item), artist: item.artist || 'Fichier local' },
+          {
+            title: getDisplayTitle(item),
+            artist: item.artist || 'Fichier local',
+            artworkUrl: item.artworkUri,
+          },
           {
             showSeekBackward: true,
             showSeekForward: true,
-            showNextTrack: playlistId !== null,
-            showPreviousTrack: playlistId !== null,
+            showNextTrack: true,
+            showPreviousTrack: true,
             seekBackwardIntervalSeconds: 15,
             seekForwardIntervalSeconds: 15,
           },
         );
-        player.play();
+        audioPlaylistRef.current.play();
       } else {
+        audioPlaylistRef.current.pause();
+        audioPlaylistRef.current.clearLockScreenControls();
         player.pause();
         videoPlayer.replace(item.uri);
         videoPlayer.play();
       }
     },
-    [player, videoPlayer],
+    [loopMode, mediaFiles, player, playlists, sortMode, videoPlayer],
   );
 
   const playAdjacentTrack = (direction: -1 | 1) => {
-    const playlist = playlists.find((item) => item.id === playingPlaylistId);
-    const queue = playlist
-      ? playlist.tracks
-      : mediaFiles
-          .filter((item) => item.kind === 'audio')
-          .slice()
-          .sort((first, second) =>
-            sortMode === 'title'
-              ? getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
-                  numeric: true,
-                  sensitivity: 'base',
-                })
-              : (second.addedAt ?? 0) - (first.addedAt ?? 0),
-          );
-    const currentIndex = queue.findIndex((item) => item.uri === selectedUri);
-    if (currentIndex < 0 || queue.length < 2) return;
-
-    let nextIndex = currentIndex + direction;
-    if (nextIndex < 0 || nextIndex >= queue.length) {
-      if (loopMode !== 'playlist') return;
-      nextIndex = (nextIndex + queue.length) % queue.length;
-    }
-
-    playMedia(queue[nextIndex], playlist?.id ?? null);
+    if (playbackQueue.current.tracks.length < 2) return;
+    if (direction < 0) audioPlaylistRef.current.previous();
+    else audioPlaylistRef.current.next();
   };
 
   useEffect(() => {
@@ -717,10 +787,44 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (audioStatus.error) {
-      Alert.alert('Lecture impossible', audioStatus.error);
+    audioPlaylistRef.current.muted = true;
+    if (selectedMedia?.kind !== 'audio') {
+      player.pause();
+      return;
     }
-  }, [audioStatus.error]);
+
+    playerRef.current.volume = 1;
+    player.replace(selectedMedia.uri);
+    if (audioPlaylistRef.current.playing) player.play();
+    else player.pause();
+  }, [audioPlaylist, player, selectedMedia?.kind, selectedMedia?.uri]);
+
+  useEffect(() => {
+    if (selectedMedia?.kind !== 'audio') return;
+    if (audioStatus.playing) player.play();
+    else player.pause();
+  }, [audioStatus.playing, player, selectedMedia?.kind]);
+
+  useEffect(() => {
+    if (
+      selectedMedia?.kind !== 'audio' ||
+      !audioStatus.isLoaded ||
+      !playerStatus.isLoaded ||
+      Math.abs(audioStatus.currentTime - playerStatus.currentTime) < 2
+    ) {
+      return;
+    }
+    void player.seekTo(audioStatus.currentTime);
+    if (audioStatus.playing) player.play();
+  }, [
+    audioStatus.currentTime,
+    audioStatus.isLoaded,
+    audioStatus.playing,
+    player,
+    selectedMedia?.kind,
+    playerStatus.currentTime,
+    playerStatus.isLoaded,
+  ]);
 
   useEffect(() => {
     if (!visualizerEnabled || selectedMedia?.kind !== 'audio') {
@@ -856,7 +960,10 @@ export default function App() {
         if (!Array.isArray(parsed) || !parsed.every(isPlaylist)) {
           throw new Error('Les playlists enregistrées sont dans un format invalide.');
         }
-        if (active) setPlaylists(parsed);
+        if (active) {
+          playlistsRef.current = parsed;
+          setPlaylists(parsed);
+        }
       } catch (error) {
         Alert.alert(
           'Chargement des playlists impossible',
@@ -869,28 +976,6 @@ export default function App() {
       active = false;
     };
   }, []);
-
-  const savePlaylists = async (updatedPlaylists: Playlist[]) => {
-    try {
-      const playlistsForStorage = updatedPlaylists.map(({ tracks, ...playlist }) => ({
-        ...playlist,
-        tracks: tracks.map(({ artworkUri, ...track }) =>
-          artworkUri && !artworkUri.startsWith('data:')
-            ? { ...track, artworkUri }
-            : track,
-        ),
-      }));
-      await AsyncStorage.setItem(PLAYLISTS_STORAGE_KEY, JSON.stringify(playlistsForStorage));
-      setPlaylists(updatedPlaylists);
-      return true;
-    } catch (error) {
-      Alert.alert(
-        'Enregistrement impossible',
-        error instanceof Error ? error.message : 'Une erreur inattendue est survenue.',
-      );
-      return false;
-    }
-  };
 
   const startPlaylistCreation = () => {
     setDraftPlaylistId(null);
@@ -957,6 +1042,7 @@ export default function App() {
 
   useEffect(() => {
     playbackQueue.current = {
+      ...playbackQueue.current,
       loopMode,
       mediaFiles,
       playingPlaylistId,
@@ -966,48 +1052,25 @@ export default function App() {
   }, [loopMode, mediaFiles, playingPlaylistId, playlists, selectedUri]);
 
   useEffect(() => {
-    const subscription = player.addListener('playbackStatusUpdate', (status) => {
-      const { loopMode: currentLoopMode, mediaFiles: currentMediaFiles, playingPlaylistId: currentPlaylistId, playlists: currentPlaylists, selectedUri: currentUri } =
-        playbackQueue.current;
-      if (!currentUri) return;
+    audioPlaylistRef.current.loop =
+      loopMode === 'track' ? 'single' : loopMode === 'playlist' ? 'all' : 'none';
+  }, [loopMode]);
 
-      const currentTrack =
-        currentPlaylists
-          .flatMap((playlist) => playlist.tracks)
-          .find((item) => item.uri === currentUri) ??
-        currentMediaFiles.find((item) => item.uri === currentUri);
-      if (currentTrack?.kind !== 'audio') return;
+  useEffect(() => {
+    const subscription = audioPlaylist.addListener('trackChanged', ({ currentIndex }) => {
+      const item = playbackQueue.current.tracks[currentIndex];
+      if (!item) return;
 
-      if (!status.didJustFinish) {
-        awaitingAudioStart.current = false;
-        lastFinishedUri.current = null;
-        return;
-      }
-      if (awaitingAudioStart.current || lastFinishedUri.current === currentUri) {
-        return;
-      }
-      lastFinishedUri.current = currentUri;
-
-      if (currentLoopMode === 'track') {
-        const track =
-          currentPlaylists
-            .flatMap((playlist) => playlist.tracks)
-            .find((item) => item.uri === currentUri) ??
-          currentMediaFiles.find((item) => item.uri === currentUri);
-        if (track) {
-          playMedia(track, currentPlaylistId);
-          return;
-        }
-      }
-      if (!currentPlaylistId) return;
-      const playlist = currentPlaylists.find((item) => item.id === currentPlaylistId);
-      const nextTrack = playlist
-        ? getNextPlaylistTrack(playlist, currentUri, currentLoopMode)
-        : null;
-      if (nextTrack) playMedia(nextTrack, currentPlaylistId);
+      playbackQueue.current = { ...playbackQueue.current, selectedUri: item.uri };
+      setSelectedUri(item.uri);
+      audioPlaylist.updateLockScreenMetadata({
+        title: getDisplayTitle(item),
+        artist: item.artist || 'Fichier local',
+        artworkUrl: item.artworkUri,
+      });
     });
     return () => subscription.remove();
-  }, [playMedia, player]);
+  }, [audioPlaylist]);
 
   useEffect(() => {
     const subscription = videoPlayer.addListener('playToEnd', () => {
@@ -1106,12 +1169,15 @@ export default function App() {
   const seekAudio = (locationX: number, width: number) => {
     if (!audioStatus.duration || width <= 0) return;
     const position = Math.max(0, Math.min(locationX / width, 1));
-    void player.seekTo(position * audioStatus.duration);
+    const positionSeconds = position * audioStatus.duration;
+    void audioPlaylist.seekTo(positionSeconds);
+    void player.seekTo(positionSeconds);
   };
 
   const toggleVisualizer = async () => {
     if (visualizerEnabled) {
       setVisualizerEnabled(false);
+      setVisualizerLevels(Array(VISUALIZER_BAR_COUNT).fill(0.06));
       return;
     }
     if (!player.isAudioSamplingSupported) {
@@ -1557,21 +1623,23 @@ export default function App() {
                     </Text>
                   </Pressable>
                 </View>
-                <View accessible accessibilityLabel="Diagramme audio en bâtonnets" style={styles.visualizerChart}>
-                  <View pointerEvents="none" style={styles.visualizerGrid}>
-                    <View style={styles.visualizerGridLine} />
-                    <View style={styles.visualizerGridLine} />
-                    <View style={styles.visualizerGridLine} />
+                {visualizerEnabled && (
+                  <View accessible accessibilityLabel="Diagramme audio en bâtonnets" style={styles.visualizerChart}>
+                    <View pointerEvents="none" style={styles.visualizerGrid}>
+                      <View style={styles.visualizerGridLine} />
+                      <View style={styles.visualizerGridLine} />
+                      <View style={styles.visualizerGridLine} />
+                    </View>
+                    <View style={styles.visualizerBars}>
+                      {visualizerLevels.map((level, index) => (
+                        <View
+                          key={index}
+                          style={[styles.visualizerBar, { height: `${Math.max(6, level * 100)}%` }]}
+                        />
+                      ))}
+                    </View>
                   </View>
-                  <View style={styles.visualizerBars}>
-                  {visualizerLevels.map((level, index) => (
-                    <View
-                      key={index}
-                      style={[styles.visualizerBar, { height: `${Math.max(6, level * 100)}%` }]}
-                    />
-                  ))}
-                  </View>
-                </View>
+                )}
                 <View style={styles.loopModes}>
                   {([
                     ['off', 'Désactivée'],
@@ -1620,7 +1688,11 @@ export default function App() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="Reculer de 15 secondes"
-                    onPress={() => void player.seekTo(Math.max(0, audioStatus.currentTime - 15))}
+                    onPress={() => {
+                      const position = Math.max(0, audioStatus.currentTime - 15);
+                      void audioPlaylist.seekTo(position);
+                      void player.seekTo(position);
+                    }}
                     style={styles.skipButton}
                   >
                     <Text style={styles.skipText}>↶15</Text>
@@ -1628,7 +1700,15 @@ export default function App() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={audioStatus.playing ? 'Mettre en pause' : 'Lire'}
-                    onPress={() => (audioStatus.playing ? player.pause() : player.play())}
+                    onPress={() => {
+                      if (audioStatus.playing) {
+                        audioPlaylist.pause();
+                        player.pause();
+                      } else {
+                        audioPlaylist.play();
+                        player.play();
+                      }
+                    }}
                     style={styles.playButton}
                   >
                     <Text style={styles.playGlyph}>{audioStatus.playing ? 'Ⅱ' : '▶'}</Text>
@@ -1636,9 +1716,11 @@ export default function App() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="Avancer de 15 secondes"
-                    onPress={() =>
-                      void player.seekTo(Math.min(audioStatus.duration, audioStatus.currentTime + 15))
-                    }
+                    onPress={() => {
+                      const position = Math.min(audioStatus.duration, audioStatus.currentTime + 15);
+                      void audioPlaylist.seekTo(position);
+                      void player.seekTo(position);
+                    }}
                     style={styles.skipButton}
                   >
                     <Text style={styles.skipText}>15↷</Text>
