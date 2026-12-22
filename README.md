@@ -7,7 +7,8 @@ Lecteur mobile de fichiers audio MP3 et de vidéos MP4, construit avec Expo et R
 - Import de plusieurs fichiers depuis l’appareil
 - Ajout des fichiers audio et vidéo uniquement via le bouton d’import
 - Bibliothèque avec filtres audio et vidéo
-- Tri par date d’ajout ou par titre
+- Tri par date d’ajout, titre ou nombre d’écoutes
+- Compteur d’écoutes par morceau, conservé sur l’appareil et incrémenté au démarrage d’une lecture
 - Création, modification et suppression de playlists conservées sur l’appareil
 - Pochettes intégrées des MP3, avec visuel de remplacement si aucune image n’est présente
 - Lecture audio avec pause, reprise, avance/recul de 15 secondes et recherche

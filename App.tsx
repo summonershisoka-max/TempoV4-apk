@@ -38,8 +38,9 @@ type MediaFile = {
   album?: string;
 };
 type Filter = 'all' | MediaKind;
-type SortMode = 'title' | 'added';
+type SortMode = 'title' | 'added' | 'plays';
 type LoopMode = 'off' | 'track' | 'playlist';
+type ListenCounts = Record<string, number>;
 type Playlist = {
   id: string;
   name: string;
@@ -47,6 +48,7 @@ type Playlist = {
 };
 
 const PLAYLISTS_STORAGE_KEY = 'tempv2.playlists.v1';
+const LISTEN_COUNTS_STORAGE_KEY = 'tempv2.listen-counts.v1';
 const ONLINE_ARTWORK_CACHE_KEY = 'tempv2.online-artwork.v3';
 const VISUALIZER_BAR_COUNT = 32;
 const ARTWORK_PALETTES = [
@@ -75,6 +77,43 @@ function isMediaFile(value: unknown): value is MediaFile {
 
 function getDisplayTitle(item: MediaFile) {
   return item.title || item.name.replace(/\.[^.]+$/, '');
+}
+
+function getListenCountKey(item: MediaFile) {
+  const { title, artist } = getArtworkSearchTerms(item);
+  const normalizedTitle = normalizeArtworkSearchText(title);
+  const normalizedArtist = normalizeArtworkSearchText(artist);
+  const normalizedAlbum = normalizeArtworkSearchText(item.album ?? '');
+  const identity = normalizedTitle || normalizeArtworkSearchText(item.name.replace(/\.[^.]+$/, ''));
+  return `track:${JSON.stringify([normalizedArtist, identity, normalizedAlbum])}`;
+}
+
+function isListenCounts(value: unknown): value is ListenCounts {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value).every(
+    (count) => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0,
+  );
+}
+
+function compareMedia(
+  first: MediaFile,
+  second: MediaFile,
+  sortMode: SortMode,
+  listenCounts: ListenCounts,
+) {
+  if (sortMode === 'title') {
+    return getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
+      numeric: true,
+      sensitivity: 'base',
+    });
+  }
+  if (sortMode === 'plays') {
+    const playsDifference =
+      (listenCounts[getListenCountKey(second)] ?? 0) -
+      (listenCounts[getListenCountKey(first)] ?? 0);
+    if (playsDifference !== 0) return playsDifference;
+  }
+  return (second.addedAt ?? 0) - (first.addedAt ?? 0);
 }
 
 function getRecordingKey(item: MediaFile) {
@@ -955,12 +994,16 @@ function getNextPlaylistTrack(
 
 export default function App() {
   const [mediaFiles, setMediaFiles] = useState<MediaFile[]>([]);
+  const [listenCounts, setListenCounts] = useState<ListenCounts>({});
   const [selectedUri, setSelectedUri] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('all');
   const [sortMode, setSortMode] = useState<SortMode>('added');
   const [progressWidth, setProgressWidth] = useState(0);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const playlistsRef = useRef(playlists);
+  const listenCountsRef = useRef(listenCounts);
+  const listenCountsLoadRef = useRef<Promise<void>>(Promise.resolve());
+  const listenCountsSaveRef = useRef<Promise<void>>(Promise.resolve());
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [playingPlaylistId, setPlayingPlaylistId] = useState<string | null>(null);
   const [showPlaylists, setShowPlaylists] = useState(false);
@@ -1005,16 +1048,10 @@ export default function App() {
   const selectedPlaylist = playlists.find((item) => item.id === selectedPlaylistId) ?? null;
   const visibleMedia = useMemo(() => {
     const filtered = mediaFiles.filter((item) => filter === 'all' || item.kind === filter);
-    return filtered.sort((first, second) => {
-      if (sortMode === 'title') {
-        return getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
-          numeric: true,
-          sensitivity: 'base',
-        });
-      }
-      return (second.addedAt ?? 0) - (first.addedAt ?? 0);
-    });
-  }, [filter, mediaFiles, sortMode]);
+    return filtered.sort((first, second) =>
+      compareMedia(first, second, sortMode, listenCounts),
+    );
+  }, [filter, listenCounts, mediaFiles, sortMode]);
   const missingArtworkCount = mediaFiles.filter(
     (item) => item.kind === 'audio' && !item.artworkUri,
   ).length;
@@ -1043,6 +1080,32 @@ export default function App() {
       );
       return false;
     }
+  }, []);
+
+  const incrementListenCount = useCallback((item: MediaFile) => {
+    if (item.kind !== 'audio') return;
+
+    void (async () => {
+      await listenCountsLoadRef.current;
+      const key = getListenCountKey(item);
+      const updatedCounts = {
+        ...listenCountsRef.current,
+        [key]: (listenCountsRef.current[key] ?? 0) + 1,
+      };
+      listenCountsRef.current = updatedCounts;
+      setListenCounts(updatedCounts);
+
+      const save = listenCountsSaveRef.current.then(() =>
+        AsyncStorage.setItem(LISTEN_COUNTS_STORAGE_KEY, JSON.stringify(updatedCounts)),
+      );
+      listenCountsSaveRef.current = save.catch((error: unknown) => {
+        Alert.alert(
+          'Compteur non enregistré',
+          error instanceof Error ? error.message : 'Le nombre d’écoutes n’a pas pu être enregistré.',
+        );
+      });
+      await listenCountsSaveRef.current;
+    })();
   }, []);
 
   const applyArtworkToRelatedTracks = useCallback(async (
@@ -1192,6 +1255,7 @@ export default function App() {
 
   const playMedia = useCallback(
     (item: MediaFile, playlistId: string | null = null) => {
+      incrementListenCount(item);
       const playlist = playlists.find((candidate) => candidate.id === playlistId);
       const queue = playlist
         ? playlist.tracks.filter((track) => track.kind === 'audio')
@@ -1199,12 +1263,7 @@ export default function App() {
             .filter((track) => track.kind === 'audio')
             .slice()
             .sort((first, second) =>
-              sortMode === 'title'
-                ? getDisplayTitle(first).localeCompare(getDisplayTitle(second), 'fr', {
-                    numeric: true,
-                    sensitivity: 'base',
-                  })
-                : (second.addedAt ?? 0) - (first.addedAt ?? 0),
+              compareMedia(first, second, sortMode, listenCountsRef.current),
             );
       if (item.kind === 'audio' && !queue.some((track) => track.uri === item.uri)) {
         queue.push(item);
@@ -1229,7 +1288,7 @@ export default function App() {
         videoPlayer.play();
       }
     },
-    [mediaFiles, player, playlists, sortMode, videoPlayer],
+    [incrementListenCount, mediaFiles, player, playlists, sortMode, videoPlayer],
   );
 
   const playAdjacentTrack = (direction: -1 | 1) => {
@@ -1311,8 +1370,10 @@ export default function App() {
       const item = playbackQueue.current.tracks[currentIndex];
       if (!item) return;
 
+      const changedTrack = playbackQueue.current.selectedUri !== item.uri;
       playbackQueue.current = { ...playbackQueue.current, selectedUri: item.uri };
       setSelectedUri(item.uri);
+      if (changedTrack) incrementListenCount(item);
       audioPlaylist.updateLockScreenMetadata({
         title: getDisplayTitle(item),
         artist: item.artist || getFilenameSearchTerms(item.name).artist || 'Fichier local',
@@ -1320,7 +1381,7 @@ export default function App() {
       });
     });
     return () => subscription.remove();
-  }, [audioPlaylist]);
+  }, [audioPlaylist, incrementListenCount]);
 
   useEffect(() => {
     if (selectedMedia?.kind !== 'audio') {
@@ -1396,6 +1457,32 @@ export default function App() {
       player.setAudioSamplingEnabled(false);
     };
   }, [player, selectedMedia?.kind, visualizerEnabled]);
+
+  useEffect(() => {
+    let active = true;
+    listenCountsLoadRef.current = (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(LISTEN_COUNTS_STORAGE_KEY);
+        if (stored === null) return;
+        const parsed: unknown = JSON.parse(stored);
+        if (!isListenCounts(parsed)) {
+          throw new Error('Le compteur d’écoutes enregistré est dans un format invalide.');
+        }
+        if (active) {
+          listenCountsRef.current = parsed;
+          setListenCounts(parsed);
+        }
+      } catch (error) {
+        Alert.alert(
+          'Chargement du compteur impossible',
+          error instanceof Error ? error.message : 'Une erreur inattendue est survenue.',
+        );
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -1772,6 +1859,7 @@ export default function App() {
                 {([
                   ['added', 'Ajout récent'],
                   ['title', 'Titre A–Z'],
+                  ['plays', 'Écoutes'],
                 ] as const).map(([mode, label]) => (
                   <Pressable
                     accessibilityRole="button"
@@ -1823,6 +1911,12 @@ export default function App() {
                           {item.album && item.artist ? ` · ${item.album}` : ''}
                           {item.size ? ` · ${(item.size / (1024 * 1024)).toFixed(1)} Mo` : ''}
                         </Text>
+                        {item.kind === 'audio' && (
+                          <Text style={styles.trackListenCount}>
+                            {listenCounts[getListenCountKey(item)] ?? 0} écoute
+                            {listenCounts[getListenCountKey(item)] === 1 ? '' : 's'}
+                          </Text>
+                        )}
                       </View>
                       <Text style={styles.trackIndex}>
                         {isSelected && audioStatus.playing ? '♫' : `0${index + 1}`}
@@ -2606,6 +2700,11 @@ const styles = StyleSheet.create({
     fontSize: 9,
     letterSpacing: 1.1,
     marginTop: 5,
+  },
+  trackListenCount: {
+    color: '#777984',
+    fontSize: 9,
+    marginTop: 3,
   },
   trackIndex: {
     color: '#8E8D97',
