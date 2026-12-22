@@ -1,7 +1,7 @@
 {
   "expo": {
-    "name": "Tempo",
-    "slug": "tempo",
+    "name": "TempV2",
+    "slug": "tempv2",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -23,7 +23,7 @@
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
       ],
-      "package": "com.anonymous.tempo"
+      "package": "com.anonymous.tempv2"
     },
     "web": {
       "favicon": "./assets/favicon.png"

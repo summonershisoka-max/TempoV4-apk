@@ -1,4 +1,4 @@
-# Tempo
+# TempV2
 
 Lecteur mobile de fichiers audio MP3 et de vidéos MP4, construit avec Expo et React Native.
 
