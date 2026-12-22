@@ -332,12 +332,12 @@ async function findOnlineArtwork(item: MediaFile) {
   await loadOnlineArtworkCache();
   if (onlineArtworkCache.has(cacheKey)) {
     const cachedUri = onlineArtworkCache.get(cacheKey);
-    if (!cachedUri) return undefined;
-    try {
-      if (new File(cachedUri).exists) return cachedUri;
-      onlineArtworkCache.delete(cacheKey);
-    } catch (error) {
-      console.warn('Pochette locale illisible.', error);
+    if (cachedUri) {
+      try {
+        if (new File(cachedUri).exists) return cachedUri;
+      } catch (error) {
+        console.warn('Pochette locale illisible.', error);
+      }
       onlineArtworkCache.delete(cacheKey);
     }
   }
@@ -429,8 +429,6 @@ async function findOnlineArtwork(item: MediaFile) {
       }
     }
 
-    onlineArtworkCache.set(cacheKey, null);
-    await saveOnlineArtworkCache();
     return undefined;
   } catch (error) {
     console.warn('Recherche de pochette en ligne impossible.', error);
@@ -532,6 +530,8 @@ export default function App() {
   const [playlistName, setPlaylistName] = useState('');
   const [draftTrackUris, setDraftTrackUris] = useState<string[]>([]);
   const [isScanning, setIsScanning] = useState(false);
+  const [isSearchingArtwork, setIsSearchingArtwork] = useState(false);
+  const [artworkSearchProgress, setArtworkSearchProgress] = useState(0);
   const [loopMode, setLoopMode] = useState<LoopMode>('off');
   const [visualizerEnabled, setVisualizerEnabled] = useState(false);
   const [visualizerLevels, setVisualizerLevels] = useState<number[]>(
@@ -567,21 +567,70 @@ export default function App() {
       return (second.addedAt ?? 0) - (first.addedAt ?? 0);
     });
   }, [filter, mediaFiles, sortMode]);
+  const missingArtworkCount = mediaFiles.filter(
+    (item) => item.kind === 'audio' && !item.artworkUri,
+  ).length;
   const progress = audioStatus.duration
     ? Math.min(audioStatus.currentTime / audioStatus.duration, 1)
     : 0;
   const lookupMissingArtwork = useCallback(async (items: MediaFile[]) => {
-    for (const item of items) {
-      if (item.kind !== 'audio' || item.artworkUri) continue;
+    const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
+    let found = 0;
+    setArtworkSearchProgress(0);
+
+    for (const [index, item] of missingArtwork.entries()) {
       const artworkUri = await findOnlineArtwork(item);
-      if (!artworkUri) continue;
-      setMediaFiles((current) =>
-        current.map((media) =>
-          media.uri === item.uri && !media.artworkUri ? { ...media, artworkUri } : media,
-        ),
-      );
+      if (artworkUri) {
+        found += 1;
+        setMediaFiles((current) =>
+          current.map((media) =>
+            media.uri === item.uri && !media.artworkUri ? { ...media, artworkUri } : media,
+          ),
+        );
+      }
+      setArtworkSearchProgress(index + 1);
     }
+
+    return { found, total: missingArtwork.length };
   }, []);
+
+  const searchMissingArtwork = async (items: MediaFile[] = mediaFiles) => {
+    const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
+    if (missingArtwork.length === 0) {
+      Alert.alert('Pochettes à jour', 'Tous vos morceaux ont déjà une pochette intégrée ou enregistrée.');
+      return;
+    }
+
+    setIsSearchingArtwork(true);
+    try {
+      const result = await lookupMissingArtwork(missingArtwork);
+      Alert.alert(
+        'Recherche terminée',
+        result.found > 0
+          ? `${result.found} pochette${result.found === 1 ? '' : 's'} trouvée${result.found === 1 ? '' : 's'} et enregistrée${result.found === 1 ? '' : 's'} pour une consultation hors ligne.`
+          : 'Aucune pochette correspondante trouvée. Vous pourrez réessayer plus tard.',
+      );
+    } finally {
+      setIsSearchingArtwork(false);
+    }
+  };
+
+  const offerArtworkSearch = (items: MediaFile[]) => {
+    const missingArtwork = items.filter((item) => item.kind === 'audio' && !item.artworkUri);
+    if (missingArtwork.length === 0) return;
+
+    Alert.alert(
+      'Rechercher les pochettes ?',
+      `${missingArtwork.length} morceau${missingArtwork.length === 1 ? '' : 'x'} sans pochette. Autorisez une recherche en ligne ? Les pochettes trouvées seront gardées hors ligne.`,
+      [
+        { text: 'Pas maintenant', style: 'cancel' },
+        {
+          text: 'Rechercher',
+          onPress: () => void searchMissingArtwork(items),
+        },
+      ],
+    );
+  };
 
   const playMedia = useCallback(
     (item: MediaFile, playlistId: string | null = null) => {
@@ -778,8 +827,6 @@ export default function App() {
           ...supportedFiles.filter((item) => !knownUris.has(item.uri)),
         ];
       });
-      void lookupMissingArtwork(supportedFiles);
-
       if (supportedFiles.length === 0) {
         Alert.alert('Aucun média trouvé', 'Le dossier Téléchargements ne contient aucun MP3 ou MP4.');
       }
@@ -791,7 +838,7 @@ export default function App() {
     } finally {
       setIsScanning(false);
     }
-  }, [lookupMissingArtwork]);
+  }, []);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -1032,7 +1079,7 @@ export default function App() {
           return [...current, ...imported.filter((item) => !knownUris.has(item.uri))];
         });
         if (!selectedUri) playMedia(imported[0]);
-        void lookupMissingArtwork(imported);
+        offerArtworkSearch(imported);
       }
     } catch (error) {
       Alert.alert(
@@ -1139,6 +1186,24 @@ export default function App() {
           <Text style={styles.importIcon}>＋</Text>
           <Text style={styles.importText}>Importer des fichiers</Text>
         </Pressable>
+        {missingArtworkCount > 0 && (
+          <Pressable
+            accessibilityRole="button"
+            disabled={isSearchingArtwork}
+            onPress={() => void searchMissingArtwork()}
+            style={({ pressed }) => [
+              styles.artworkSearchButton,
+              (pressed || isSearchingArtwork) && styles.pressed,
+            ]}
+          >
+            <Text style={styles.artworkSearchIcon}>✦</Text>
+            <Text style={styles.artworkSearchText}>
+              {isSearchingArtwork
+                ? `Recherche des pochettes… ${artworkSearchProgress}/${missingArtworkCount}`
+                : `Rechercher les pochettes manquantes (${missingArtworkCount})`}
+            </Text>
+          </Pressable>
+        )}
 
         <View style={styles.modeTabs}>
           <Pressable
@@ -1492,13 +1557,20 @@ export default function App() {
                     </Text>
                   </Pressable>
                 </View>
-                <View accessible accessibilityLabel="Visualiseur audio" style={styles.visualizer}>
+                <View accessible accessibilityLabel="Diagramme audio en bâtonnets" style={styles.visualizerChart}>
+                  <View pointerEvents="none" style={styles.visualizerGrid}>
+                    <View style={styles.visualizerGridLine} />
+                    <View style={styles.visualizerGridLine} />
+                    <View style={styles.visualizerGridLine} />
+                  </View>
+                  <View style={styles.visualizerBars}>
                   {visualizerLevels.map((level, index) => (
                     <View
                       key={index}
-                      style={[styles.visualizerBar, { height: Math.max(4, level * 58) }]}
+                      style={[styles.visualizerBar, { height: `${Math.max(6, level * 100)}%` }]}
                     />
                   ))}
+                  </View>
                 </View>
                 <View style={styles.loopModes}>
                   {([
@@ -1755,6 +1827,28 @@ const styles = StyleSheet.create({
     color: '#17151A',
     fontWeight: '700',
     fontSize: 15,
+  },
+  artworkSearchButton: {
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    marginTop: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: '#22232D',
+    borderWidth: 1,
+    borderColor: '#343540',
+  },
+  artworkSearchIcon: {
+    color: '#F17859',
+    fontSize: 14,
+  },
+  artworkSearchText: {
+    color: '#D5D2D1',
+    fontSize: 11,
+    fontWeight: '600',
   },
   modeTabs: {
     flexDirection: 'row',
@@ -2210,16 +2304,39 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '600',
   },
-  visualizer: {
-    height: 66,
+  visualizerChart: {
+    height: 88,
+    marginTop: 7,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#343540',
+    backgroundColor: '#171820',
+    overflow: 'hidden',
+  },
+  visualizerGrid: {
+    ...StyleSheet.absoluteFill,
+    top: 10,
+    bottom: 10,
+    justifyContent: 'space-around',
+  },
+  visualizerGridLine: {
+    height: 1,
+    backgroundColor: '#292A34',
+  },
+  visualizerBars: {
+    position: 'absolute',
+    top: 10,
+    right: 9,
+    bottom: 10,
+    left: 9,
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-end',
     justifyContent: 'space-between',
-    marginTop: 5,
   },
   visualizerBar: {
-    width: 5,
-    borderRadius: 3,
+    width: 4,
+    borderTopLeftRadius: 3,
+    borderTopRightRadius: 3,
     backgroundColor: '#F17859',
   },
   controls: {
